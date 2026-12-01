@@ -1,0 +1,179 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Tue, 1 Dec 2026 19:15:02 +0000
+Subject: csm-manager.c: Don't wait in END_SESSION for clients already silent
+ in an inactive session
+
+When the grace period of an inactive session runs out, the clients that
+never answered the end-session query are dropped and the logout goes on.
+END_SESSION then sends them their save request again and waits its full
+phase timeout for them, although the reason they were silent is still
+in effect: compiz, suspended by the X server while its session is
+switched away, cannot answer either message. A logout requested while
+switched away so takes about a minute.
+
+Remember the clients the grace dropped. While the session is still
+inactive, END_SESSION still sends them the request but does not wait
+for them, and ends at once if nobody else is left to wait for. A client
+that answers after all, or goes away, is forgotten again.
+
+Assisted-by: Claude Code:claude-opus-5-5
+---
+ cinnamon-session/csm-manager.c | 63 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+
+diff --git a/cinnamon-session/csm-manager.c b/cinnamon-session/csm-manager.c
+index 35b984f..b772e25 100644
+--- a/cinnamon-session/csm-manager.c
++++ b/cinnamon-session/csm-manager.c
+@@ -130,6 +130,7 @@ struct CsmManagerPrivate
+         GSList                 *query_clients;
+         guint                   query_timeout_id;
+         gboolean                query_grace_used;
++        GSList                 *silent_clients;
+         /* This is used for CSM_MANAGER_PHASE_END_SESSION only at the moment,
+          * since it uses a sublist of all running client that replied in a
+          * specific way */
+@@ -832,8 +833,44 @@ do_phase_startup (CsmManager *manager)
+ typedef struct {
+         CsmManager *manager;
+         guint       flags;
++        gboolean    skip_silent;
++        guint       n_skipped;
+ } ClientEndSessionData;
+ 
++static gboolean
++silent_client_has (CsmManager *manager,
++                   const char *id)
++{
++        return g_slist_find_custom (manager->priv->silent_clients, id, (GCompareFunc)g_strcmp0) != NULL;
++}
++
++static void
++silent_client_add (CsmManager *manager,
++                   const char *id)
++{
++        if (! silent_client_has (manager, id))
++                manager->priv->silent_clients = g_slist_prepend (manager->priv->silent_clients, g_strdup (id));
++}
++
++static void
++silent_client_remove (CsmManager *manager,
++                      const char *id)
++{
++        GSList *l = g_slist_find_custom (manager->priv->silent_clients, id, (GCompareFunc)g_strcmp0);
++
++        if (l != NULL) {
++                g_free (l->data);
++                manager->priv->silent_clients = g_slist_delete_link (manager->priv->silent_clients, l);
++        }
++}
++
++static void
++silent_clients_clear (CsmManager *manager)
++{
++        g_slist_free_full (manager->priv->silent_clients, g_free);
++        manager->priv->silent_clients = NULL;
++}
++
+ 
+ static gboolean
+ _client_end_session (CsmClient            *client,
+@@ -848,6 +885,11 @@ _client_end_session (CsmClient            *client,
+                 g_warning ("Unable to query client: %s", error->message);
+                 g_error_free (error);
+                 /* FIXME: what should we do if we can't communicate with client? */
++        } else if (data->skip_silent && silent_client_has (data->manager, csm_client_peek_id (client))) {
++                /* It did not answer the query either, and the session is
++                 * still inactive: it is told, but not waited for. */
++                g_debug ("CsmManager: not waiting for silent client: %s", csm_client_peek_id (client));
++                data->n_skipped++;
+         } else {
+                 g_debug ("CsmManager: adding client to end-session clients: %s", csm_client_peek_id (client));
+                 data->manager->priv->query_clients = g_slist_prepend (data->manager->priv->query_clients,
+@@ -869,9 +911,14 @@ static void
+ do_phase_end_session (CsmManager *manager)
+ {
+         ClientEndSessionData data;
++        gboolean             active = TRUE;
++
++        g_object_get (manager->priv->system, "active", &active, NULL);
+ 
+         data.manager = manager;
+         data.flags = 0;
++        data.skip_silent = ! active;
++        data.n_skipped = 0;
+ 
+         close_end_session_dialog (manager);
+ 
+@@ -895,6 +942,10 @@ do_phase_end_session (CsmManager *manager)
+                 csm_store_foreach (manager->priv->clients,
+                                    (CsmStoreFunc)_client_end_session_helper,
+                                    &data);
++
++                /* Nobody left to wait for: don't sit out the phase timeout. */
++                if (data.n_skipped > 0 && manager->priv->query_clients == NULL)
++                        end_phase (manager);
+         } else {
+                 end_phase (manager);
+         }
+@@ -907,6 +958,8 @@ do_phase_end_session_part_2 (CsmManager *manager)
+ 
+         data.manager = manager;
+         data.flags = 0;
++        data.skip_silent = FALSE;
++        data.n_skipped = 0;
+ 
+         if (manager->priv->logout_mode == CSM_MANAGER_LOGOUT_MODE_FORCE) {
+                 data.flags |= CSM_CLIENT_END_SESSION_FLAG_FORCEFUL;
+@@ -1085,6 +1138,8 @@ cancel_end_session (CsmManager *manager)
+         /* switch back to running phase */
+         g_debug ("CsmManager: Cancelling the end of session");
+ 
++        silent_clients_clear (manager);
++
+         /* remove the dialog before we remove the inhibitors, else the dialog
+          * will activate itself automatically when the last inhibitor will be
+          * removed */
+@@ -1440,6 +1495,8 @@ _on_query_end_session_timeout (CsmManager *manager)
+                 /* Don't add "not responding" inhibitors if logout is forced
+                  */
+                 if (manager->priv->logout_mode == CSM_MANAGER_LOGOUT_MODE_FORCE || ! active) {
++                        if (! active)
++                                silent_client_add (manager, csm_client_peek_id (l->data));
+                         continue;
+                 }
+ 
+@@ -1504,6 +1561,7 @@ do_phase_query_end_session (CsmManager *manager)
+         /* This phase doesn't time out unless logout is forced. Typically, this
+          * separate timer is only used to show UI. */
+         manager->priv->query_grace_used = FALSE;
++        silent_clients_clear (manager);
+         manager->priv->query_timeout_id = g_timeout_add_seconds (1, (GSourceFunc)_on_query_end_session_timeout, manager);
+ }
+ 
+@@ -3118,6 +3176,7 @@ _handle_client_end_session_response (CsmManager *manager,
+         }
+ 
+         manager->priv->query_clients = g_slist_remove (manager->priv->query_clients, client);
++        silent_client_remove (manager, csm_client_peek_id (client));
+ 
+         if (! is_ok && manager->priv->logout_mode != CSM_MANAGER_LOGOUT_MODE_FORCE) {
+                 guint         cookie;
+@@ -3315,6 +3374,8 @@ on_store_client_removed (CsmStore   *store,
+ {
+         g_debug ("CsmManager: Client removed: %s", id);
+ 
++        silent_client_remove (manager, id);
++
+         csm_exported_manager_emit_client_removed (manager->priv->skeleton, id);
+ }
+ 
+@@ -3521,6 +3582,8 @@ csm_manager_dispose (GObject *object)
+ 
+         close_end_session_dialog (manager);
+ 
++        silent_clients_clear (manager);
++
+         g_clear_object (&manager->priv->xsmp_server);
+ 
+         g_clear_object (&manager->priv->bus_proxy);

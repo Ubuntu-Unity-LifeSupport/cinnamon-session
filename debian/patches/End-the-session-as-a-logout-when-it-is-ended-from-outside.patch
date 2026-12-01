@@ -1,0 +1,286 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Tue, 1 Dec 2026 19:17:43 +0000
+Subject: End the session as a logout when it is ended from outside
+
+SIGTERM made the session manager request a forced logout, which is
+refused outside the running phase and under the logout lockdown: during
+an end-session query, a dialog or the end-session phase it was ignored,
+and a second SIGTERM killed the process. logind removing the login
+session was not acted on at all, and when the manager runs in a systemd
+user service rather than in the session's scope, as in a Unity session,
+nothing else reaches it.
+
+Add csm_manager_terminate(), called on SIGTERM and on a new
+"session-removed" signal from the systemd backend. Whatever the phase,
+it ends the session as a forced logout: it goes on from the query
+phase without waiting for clients that have not answered, keeps the
+end-session phase timeout so clients can finish saving, and quits if
+the session is still starting or already exiting. It acts once, and
+from then on nothing turns it back: a late answer from the shell's
+dialog, a cancel from a client or the dialog interface, or a request to
+reboot or shut down. It never asks logind to reboot or power off.
+
+The backend also logs which source chose the login session, since its
+removal now ends the session.
+
+Assisted-by: Claude Code:claude-opus-5-5
+---
+ cinnamon-session/csm-manager.c | 92 +++++++++++++++++++++++++++++++++++++++++-
+ cinnamon-session/csm-manager.h |  2 +
+ cinnamon-session/csm-system.c  | 14 +++++++
+ cinnamon-session/csm-systemd.c |  3 +-
+ cinnamon-session/main.c        |  2 +-
+ 5 files changed, 109 insertions(+), 4 deletions(-)
+
+diff --git a/cinnamon-session/csm-manager.c b/cinnamon-session/csm-manager.c
+index b772e25..7b1e8ee 100644
+--- a/cinnamon-session/csm-manager.c
++++ b/cinnamon-session/csm-manager.c
+@@ -131,6 +131,9 @@ struct CsmManagerPrivate
+         guint                   query_timeout_id;
+         gboolean                query_grace_used;
+         GSList                 *silent_clients;
++        /* The session is being ended from outside (SIGTERM, logind removed
++         * the session): end it as a logout and let nothing undo that. */
++        gboolean                terminating;
+         /* This is used for CSM_MANAGER_PHASE_END_SESSION only at the moment,
+          * since it uses a sublist of all running client that replied in a
+          * specific way */
+@@ -564,7 +567,7 @@ end_phase (CsmManager *manager)
+         case CSM_MANAGER_PHASE_APPLICATION:
+                 break;
+         case CSM_MANAGER_PHASE_RUNNING:
+-                if (_log_out_is_locked_down (manager)) {
++                if (! manager->priv->terminating && _log_out_is_locked_down (manager)) {
+                         g_warning ("Unable to logout: Logout has been locked down");
+                         start_next_phase = FALSE;
+                 }
+@@ -917,7 +920,7 @@ do_phase_end_session (CsmManager *manager)
+ 
+         data.manager = manager;
+         data.flags = 0;
+-        data.skip_silent = ! active;
++        data.skip_silent = ! active || manager->priv->terminating;
+         data.n_skipped = 0;
+ 
+         close_end_session_dialog (manager);
+@@ -1135,6 +1138,11 @@ cancel_end_session (CsmManager *manager)
+                 return;
+         }
+ 
++        if (manager->priv->terminating) {
++                g_debug ("CsmManager: the session is being ended from outside; not cancelling");
++                return;
++        }
++
+         /* switch back to running phase */
+         g_debug ("CsmManager: Cancelling the end of session");
+ 
+@@ -1321,6 +1329,9 @@ manager_attempt_suspend (CsmManager *manager)
+ static void
+ do_inhibit_dialog_action (CsmManager *manager)
+ {
++        if (manager->priv->terminating)
++                return;
++
+         g_debug ("Dialog told us to ignore inhibitors, performing original action: %d", manager->priv->dialog_action);
+ 
+         switch (manager->priv->dialog_action) {
+@@ -1467,6 +1478,9 @@ _on_query_end_session_timeout (CsmManager *manager)
+ 
+         g_debug ("CsmManager: query end session timed out");
+ 
++        if (manager->priv->terminating)
++                g_object_get (manager->priv->system, "active", &active, NULL);
++
+         if (manager->priv->logout_mode == CSM_MANAGER_LOGOUT_MODE_NO_CONFIRMATION
+             && manager->priv->query_clients != NULL) {
+                 g_object_get (manager->priv->system, "active", &active, NULL);
+@@ -2761,6 +2775,12 @@ handle_dialog_method_call (CsmExportedDialog     *dialog_skeleton,
+ 
+     g_debug("Dialog method received: %s", method_name);
+ 
++    if (manager->priv->terminating && g_strcmp0 (method_name, "GetCapabilities") != 0) {
++        g_debug ("The session is being ended from outside; ignoring %s", method_name);
++        g_dbus_method_invocation_return_value (invocation, NULL);
++        return TRUE;
++    }
++
+     if (g_strcmp0 (method_name, "Suspend") == 0) {
+         request_suspend (manager);
+         csm_exported_dialog_complete_suspend (dialog_skeleton, invocation);
+@@ -3262,6 +3282,62 @@ on_client_end_session_response (CsmClient  *client,
+                                              reason);
+ }
+ 
++/* The session is being ended from outside: SIGTERM, or logind removed the
++ * login session. End it as a logout whatever phase it is in, and never as
++ * a reboot or shutdown of the machine. Acts once. */
++void
++csm_manager_terminate (CsmManager *manager)
++{
++        g_return_if_fail (CSM_IS_MANAGER (manager));
++
++        if (manager->priv->terminating)
++                return;
++        manager->priv->terminating = TRUE;
++
++        g_warning ("The session is being ended from outside; ending it as a logout");
++
++        manager->priv->shell_dialog_wanted = FALSE;
++        manager->priv->shell_dialog_open = FALSE;
++        manager->priv->dialog_action = CSM_LOGOUT_ACTION_UNDEFINED;
++
++        switch (manager->priv->phase) {
++        case CSM_MANAGER_PHASE_RUNNING:
++                request_logout (manager, CSM_MANAGER_LOGOUT_MODE_FORCE);
++                break;
++        case CSM_MANAGER_PHASE_QUERY_END_SESSION: {
++                GSList *l;
++
++                manager->priv->logout_mode = CSM_MANAGER_LOGOUT_MODE_FORCE;
++                manager->priv->logout_type = CSM_MANAGER_LOGOUT_LOGOUT;
++                if (manager->priv->query_timeout_id > 0) {
++                        g_source_remove (manager->priv->query_timeout_id);
++                        manager->priv->query_timeout_id = 0;
++                }
++                /* Clients that have not answered the query are not waited
++                 * for in END_SESSION either. */
++                for (l = manager->priv->query_clients; l != NULL; l = l->next)
++                        silent_client_add (manager, csm_client_peek_id (l->data));
++                end_phase (manager);
++                break;
++        }
++        case CSM_MANAGER_PHASE_END_SESSION:
++                /* Clients may be saving now: keep the phase timeout. */
++                manager->priv->logout_mode = CSM_MANAGER_LOGOUT_MODE_FORCE;
++                manager->priv->logout_type = CSM_MANAGER_LOGOUT_LOGOUT;
++                break;
++        case CSM_MANAGER_PHASE_EXIT:
++                /* Nothing more to do here; a reboot or shutdown request still
++                 * waiting for logind only ends in csm_quit () too. */
++                csm_quit ();
++                break;
++        default:
++                /* Still starting: don't go on starting. */
++                csm_manager_set_phase (manager, CSM_MANAGER_PHASE_EXIT);
++                csm_quit ();
++                break;
++        }
++}
++
+ gboolean
+ csm_manager_logout (CsmManager *manager,
+                     guint       logout_mode,
+@@ -3791,6 +3867,10 @@ csm_manager_init (CsmManager *manager)
+                           manager);
+ 
+         manager->priv->system = csm_get_system ();
++        g_signal_connect_swapped (manager->priv->system,
++                                  "session-removed",
++                                  G_CALLBACK (csm_manager_terminate),
++                                  manager);
+ }
+ 
+ static gboolean
+@@ -4115,6 +4195,10 @@ launch_gtk_dialog (CsmManager *manager,
+     const gchar *flag;
+     g_debug ("Trying to launch fallback (Gtk) end-session dialog");
+ 
++    if (manager->priv->terminating) {
++        return;
++    }
++
+     if (dialog_process != NULL) {
+         g_debug ("There's already a session-manager dialog");
+         return;
+@@ -4241,6 +4325,10 @@ on_shell_dialog_signal (GDBusProxy  *proxy,
+                         GVariant    *parameters,
+                         CsmManager  *manager)
+ {
++    if (manager->priv->terminating) {
++        return;
++    }
++
+     if (!manager->priv->shell_dialog_open || g_strcmp0 (signal_name, "Closed") == 0) {
+         return;
+     }
+diff --git a/cinnamon-session/csm-manager.h b/cinnamon-session/csm-manager.h
+index 1bd067e..3d8c373 100644
+--- a/cinnamon-session/csm-manager.h
++++ b/cinnamon-session/csm-manager.h
+@@ -151,6 +151,8 @@ gboolean            csm_manager_logout                         (CsmManager *mana
+                                                                 guint       logout_mode,
+                                                                 GError    **error);
+ 
++void                csm_manager_terminate                      (CsmManager *manager);
++
+ gboolean            csm_manager_get_app_is_blacklisted         (CsmManager     *manager,
+                                                                 const gchar    *name);
+ gboolean            csm_manager_get_autosave_enabled           (CsmManager     *manager);
+diff --git a/cinnamon-session/csm-system.c b/cinnamon-session/csm-system.c
+index a09b562..2b17bfd 100644
+--- a/cinnamon-session/csm-system.c
++++ b/cinnamon-session/csm-system.c
+@@ -31,6 +31,7 @@
+ enum {
+         REQUEST_FAILED = 0,
+         SHUTDOWN_PREPARED,
++        SESSION_REMOVED,
+         LAST_SIGNAL
+ };
+ 
+@@ -74,6 +75,19 @@ csm_system_default_init (CsmSystemInterface *iface)
+                               g_cclosure_marshal_VOID__BOOLEAN,
+                               G_TYPE_NONE,
+                               1, G_TYPE_BOOLEAN);
++
++        /* The login session this manager runs was removed: it is ending
++         * from outside and the manager should end too. */
++        signals [SESSION_REMOVED] =
++                g_signal_new ("session-removed",
++                              CSM_TYPE_SYSTEM,
++                              G_SIGNAL_RUN_LAST,
++                              0,
++                              NULL,
++                              NULL,
++                              g_cclosure_marshal_VOID__VOID,
++                              G_TYPE_NONE,
++                              0);
+ }
+ 
+ GQuark
+diff --git a/cinnamon-session/csm-systemd.c b/cinnamon-session/csm-systemd.c
+index b07365d..a8ac64b 100644
+--- a/cinnamon-session/csm-systemd.c
++++ b/cinnamon-session/csm-systemd.c
+@@ -329,7 +329,7 @@ use_candidate (CsmSystemd *manager,
+                 free (session_id);
+                 return FALSE;
+         }
+-        g_debug ("logind session %s taken from %s", session_id, source);
++        g_message ("logind session %s taken from %s", session_id, source);
+         manager->priv->session_id = session_id;
+         manager->priv->session_path = path;
+         return TRUE;
+@@ -583,6 +583,7 @@ sd_proxy_signal_cb (GDBusProxy  *proxy,
+                         g_signal_handlers_disconnect_by_data (manager->priv->session_proxy, manager);
+                         g_clear_object (&manager->priv->session_proxy);
+                 }
++                g_signal_emit_by_name (manager, "session-removed");
+                 return;
+         }
+ 
+diff --git a/cinnamon-session/main.c b/cinnamon-session/main.c
+index b86d6d2..233613b 100644
+--- a/cinnamon-session/main.c
++++ b/cinnamon-session/main.c
+@@ -113,7 +113,7 @@ term_or_int_signal_cb (gpointer data)
+         /* let the fatal signals interrupt us */
+         g_debug ("Caught SIGINT/SIGTERM, shutting down normally.");
+ 
+-        csm_manager_logout (manager, CSM_MANAGER_LOGOUT_MODE_FORCE, NULL);
++        csm_manager_terminate (manager);
+ 
+         return FALSE;
+ }
