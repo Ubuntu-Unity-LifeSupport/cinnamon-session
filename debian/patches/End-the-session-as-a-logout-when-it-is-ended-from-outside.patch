@@ -25,15 +25,15 @@ removal now ends the session.
 
 Assisted-by: Claude Code:claude-opus-5-5
 ---
- cinnamon-session/csm-manager.c | 92 +++++++++++++++++++++++++++++++++++++++++-
+ cinnamon-session/csm-manager.c | 93 +++++++++++++++++++++++++++++++++++++++++-
  cinnamon-session/csm-manager.h |  2 +
  cinnamon-session/csm-system.c  | 14 +++++++
  cinnamon-session/csm-systemd.c |  3 +-
  cinnamon-session/main.c        |  2 +-
- 5 files changed, 109 insertions(+), 4 deletions(-)
+ 5 files changed, 110 insertions(+), 4 deletions(-)
 
 diff --git a/cinnamon-session/csm-manager.c b/cinnamon-session/csm-manager.c
-index b772e25..7b1e8ee 100644
+index b772e25..ee772d1 100644
 --- a/cinnamon-session/csm-manager.c
 +++ b/cinnamon-session/csm-manager.c
 @@ -131,6 +131,9 @@ struct CsmManagerPrivate
@@ -109,7 +109,7 @@ index b772e25..7b1e8ee 100644
      if (g_strcmp0 (method_name, "Suspend") == 0) {
          request_suspend (manager);
          csm_exported_dialog_complete_suspend (dialog_skeleton, invocation);
-@@ -3262,6 +3282,62 @@ on_client_end_session_response (CsmClient  *client,
+@@ -3262,6 +3282,63 @@ on_client_end_session_response (CsmClient  *client,
                                               reason);
  }
  
@@ -163,6 +163,7 @@ index b772e25..7b1e8ee 100644
 +                break;
 +        default:
 +                /* Still starting: don't go on starting. */
++                manager->priv->logout_type = CSM_MANAGER_LOGOUT_LOGOUT;
 +                csm_manager_set_phase (manager, CSM_MANAGER_PHASE_EXIT);
 +                csm_quit ();
 +                break;
@@ -172,7 +173,7 @@ index b772e25..7b1e8ee 100644
  gboolean
  csm_manager_logout (CsmManager *manager,
                      guint       logout_mode,
-@@ -3791,6 +3867,10 @@ csm_manager_init (CsmManager *manager)
+@@ -3791,6 +3868,10 @@ csm_manager_init (CsmManager *manager)
                            manager);
  
          manager->priv->system = csm_get_system ();
@@ -183,7 +184,7 @@ index b772e25..7b1e8ee 100644
  }
  
  static gboolean
-@@ -4115,6 +4195,10 @@ launch_gtk_dialog (CsmManager *manager,
+@@ -4115,6 +4196,10 @@ launch_gtk_dialog (CsmManager *manager,
      const gchar *flag;
      g_debug ("Trying to launch fallback (Gtk) end-session dialog");
  
@@ -194,7 +195,7 @@ index b772e25..7b1e8ee 100644
      if (dialog_process != NULL) {
          g_debug ("There's already a session-manager dialog");
          return;
-@@ -4241,6 +4325,10 @@ on_shell_dialog_signal (GDBusProxy  *proxy,
+@@ -4241,6 +4326,10 @@ on_shell_dialog_signal (GDBusProxy  *proxy,
                          GVariant    *parameters,
                          CsmManager  *manager)
  {
