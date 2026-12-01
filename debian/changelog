@@ -1,3 +1,18 @@
+cinnamon-session (6.4.2-1+unity9) resolute; urgency=medium
+
+  * d/p/Don-t-wait-in-END_SESSION-for-clients-already-silent.patch: a
+    logout requested while the session is switched away no longer waits a
+    further phase timeout in END_SESSION for clients that already failed
+    to answer the end-session query (compiz, suspended by the X server):
+    about 32 s instead of about 62 s (UNITY-20261129-001).
+  * d/p/End-the-session-as-a-logout-when-it-is-ended-from-outside.patch:
+    SIGTERM, and logind removing the login session, now end the session as
+    a forced logout in any phase, also under the logout lockdown, and
+    nothing turns that into a reboot or shutdown afterwards
+    (UNITY-20261129-001, UNITY-20261017-003).
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Tue, 01 Dec 2026 19:18:32 +0000
+
 cinnamon-session (6.4.2-1+unity8) resolute; urgency=medium
 
   * d/p/Give-clients-of-an-inactive-session-a-grace-period-befo.patch:
