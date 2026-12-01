@@ -251,7 +251,7 @@ index a09b562..2b17bfd 100644
  
  GQuark
 diff --git a/cinnamon-session/csm-systemd.c b/cinnamon-session/csm-systemd.c
-index b07365d..a8ac64b 100644
+index b07365d..2975a9e 100644
 --- a/cinnamon-session/csm-systemd.c
 +++ b/cinnamon-session/csm-systemd.c
 @@ -329,7 +329,7 @@ use_candidate (CsmSystemd *manager,
@@ -259,7 +259,7 @@ index b07365d..a8ac64b 100644
                  return FALSE;
          }
 -        g_debug ("logind session %s taken from %s", session_id, source);
-+        g_message ("logind session %s taken from %s", session_id, source);
++        g_warning ("logind session %s taken from %s", session_id, source);
          manager->priv->session_id = session_id;
          manager->priv->session_path = path;
          return TRUE;
