@@ -1,3 +1,14 @@
+cinnamon-session (6.4.2-1+unity10) resolute; urgency=medium
+
+  * d/p/Tell-the-shell-when-a-request-ends-and-let-a-confirmed-re.patch: a
+    cancelled end-session request that the shell (Unity) did not cancel
+    itself now sends the shell's dialog Close, so the shell does not keep
+    a stale request pending; and a normal logout, reboot or shutdown waits
+    for the user's answer in the shell's dialog instead of ending by itself
+    when its inhibitors go away (UNITY-20261201-007, UNITY-20261201-006).
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Wed, 02 Dec 2026 15:44:18 +0000
+
 cinnamon-session (6.4.2-1+unity9) resolute; urgency=medium
 
   * d/p/Don-t-wait-in-END_SESSION-for-clients-already-silent.patch: a
