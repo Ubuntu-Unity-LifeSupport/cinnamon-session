@@ -1,0 +1,116 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Wed, 2 Dec 2026 15:44:06 +0000
+Subject: Tell the shell when a request ends,
+ and let a confirmed request wait for it
+
+Two changes to how the session manager works with the shell's
+(Unity's) end-session dialog, both as gnome-session does it:
+
+- When an end-session request is cancelled for a reason other than the
+  shell's own Canceled answer - a client cancelling, the dialog
+  interface, a fallback - the shell is sent Close, so it does not keep
+  a request of its own pending that will never be answered. The flag
+  asking for the shell's dialog is cleared too.
+
+- A request that asked for confirmation (normal logout, reboot or
+  shutdown) no longer ends by itself while the shell's dialog is open
+  just because its inhibitors went away: the dialog is asked again,
+  without inhibitors, and the session waits for the user's answer.
+
+Assisted-by: Claude Code:claude-opus-5-5
+---
+ cinnamon-session/csm-manager.c | 52 ++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 48 insertions(+), 4 deletions(-)
+
+diff --git a/cinnamon-session/csm-manager.c b/cinnamon-session/csm-manager.c
+index ee772d1..e8a8c05 100644
+--- a/cinnamon-session/csm-manager.c
++++ b/cinnamon-session/csm-manager.c
+@@ -1130,8 +1130,34 @@ inhibitor_is_jit (gpointer      key,
+         return matches;
+ }
+ 
++/* Tell the shell (Unity) that the request it may still hold is gone, as
++ * gnome-session does for a cancel that did not come from the shell. */
+ static void
+-cancel_end_session (CsmManager *manager)
++close_shell_dialog (CsmManager *manager)
++{
++        gchar *owner;
++
++        if (manager->priv->shell_dialog_proxy == NULL)
++                return;
++
++        owner = g_dbus_proxy_get_name_owner (manager->priv->shell_dialog_proxy);
++        if (owner == NULL)
++                return;
++        g_free (owner);
++
++        g_dbus_proxy_call (manager->priv->shell_dialog_proxy,
++                           "Close",
++                           NULL,
++                           G_DBUS_CALL_FLAGS_NONE,
++                           -1,
++                           NULL,
++                           NULL,
++                           NULL);
++}
++
++static void
++cancel_end_session_full (CsmManager *manager,
++                         gboolean    from_shell)
+ {
+         /* just ignore if received outside of shutdown */
+         if (manager->priv->phase < CSM_MANAGER_PHASE_QUERY_END_SESSION) {
+@@ -1153,6 +1179,11 @@ cancel_end_session (CsmManager *manager)
+          * removed */
+         close_end_session_dialog (manager);
+ 
++        manager->priv->shell_dialog_wanted = FALSE;
++        if (! from_shell)
++                close_shell_dialog (manager);
++        manager->priv->shell_dialog_open = FALSE;
++
+         /* clear all JIT inhibitors */
+         csm_store_foreach_remove (manager->priv->inhibitors,
+                                   (CsmStoreFunc)inhibitor_is_jit,
+@@ -1172,6 +1203,12 @@ cancel_end_session (CsmManager *manager)
+         start_phase (manager);
+ }
+ 
++static void
++cancel_end_session (CsmManager *manager)
++{
++        cancel_end_session_full (manager, FALSE);
++}
++
+ static gboolean
+ process_is_running (const char * name)
+ {
+@@ -1379,8 +1416,15 @@ end_session_or_report_inhibitors (CsmManager *manager)
+ 
+         if (! manager->priv->shell_dialog_wanted &&
+             ! csm_manager_is_logout_inhibited (manager)) {
+-                end_phase (manager);
+-                return;
++                /* A request that asked for confirmation waits for the
++                 * shell's answer even when nothing inhibits it any more:
++                 * the shell's dialog is asked again, now without
++                 * inhibitors. */
++                if (! (manager->priv->shell_dialog_open &&
++                       manager->priv->logout_mode == CSM_MANAGER_LOGOUT_MODE_NORMAL)) {
++                        end_phase (manager);
++                        return;
++                }
+         }
+ 
+         switch (manager->priv->logout_type) {
+@@ -4339,7 +4383,7 @@ on_shell_dialog_signal (GDBusProxy  *proxy,
+     manager->priv->shell_dialog_open = FALSE;
+ 
+     if (g_strcmp0 (signal_name, "Canceled") == 0) {
+-        cancel_end_session (manager);
++        cancel_end_session_full (manager, TRUE);
+         return;
+     }
+ 

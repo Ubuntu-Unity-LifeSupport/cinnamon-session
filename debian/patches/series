@@ -14,3 +14,4 @@ Clear-the-client-s-watch-id-when-its-IO-watch-stops.patch
 Give-clients-of-an-inactive-session-a-grace-period-befo.patch
 Don-t-wait-in-END_SESSION-for-clients-already-silent.patch
 End-the-session-as-a-logout-when-it-is-ended-from-outside.patch
+Tell-the-shell-when-a-request-ends-and-let-a-confirmed-re.patch
