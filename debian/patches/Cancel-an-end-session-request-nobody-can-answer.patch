@@ -605,7 +605,7 @@ Assisted-by: Claude Code:claude-opus-5-5
      if (g_strcmp0 (signal_name, "Canceled") == 0) {
 +        if (manager->priv->user_presence != CSM_MANAGER_USER_SETTLED) {
 +            /* Unity's lock screen cancels the dialog it had open */
-+            g_message ("The shell cancelled the %s requested by %s while the user was %s",
++            g_warning ("The shell cancelled the %s requested by %s while the user was %s",
 +                       logout_type_name (manager->priv->logout_type),
 +                       manager->priv->requester != NULL ? manager->priv->requester : "an unknown caller",
 +                       user_presence_name (manager->priv->user_presence));
