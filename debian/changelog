@@ -1,3 +1,15 @@
+cinnamon-session (6.4.2-1+unity11) resolute; urgency=medium
+
+  * d/p/Leave-autostart-entries-to-systemd-when-the-session-file-as.patch:
+    a session file with X-Unity-AutostartBySystemd=true makes
+    cinnamon-session start only autostart entries with X-systemd-skip=true
+    and without X-GNOME-HiddenUnderSystemd=true, leaving the others to
+    systemd's xdg-autostart generator, and match OnlyShowIn/NotShowIn
+    against each name of the desktop list. Without the key nothing changes;
+    unity-session turns it on (UNITY-20261212-004, UNITY-20261017-001).
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Sat, 12 Dec 2026 04:50:02 +0000
+
 cinnamon-session (6.4.2-1+unity10) resolute; urgency=medium
 
   * d/p/Tell-the-shell-when-a-request-ends-and-let-a-confirmed-re.patch: a
