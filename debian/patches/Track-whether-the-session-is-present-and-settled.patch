@@ -1,0 +1,486 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Sat, 12 Dec 2026 16:42:10 +0000
+Subject: csm-system, csm-manager: Track whether the user is in front of
+ the session
+
+The session manager knew only whether its logind session was the active
+one on its seat. A session can be active and still have nobody in front
+of it: when the screen is locked inside the session (Unity's lock
+screen), logind's LockedHint is set and the session stays active.
+
+The system backends now also expose "locked", from logind's LockedHint
+(ConsoleKit never sets it), and can re-read both values on request, for
+a caller that blocked the main loop while their change signals were
+queued. Both values of one PropertiesChanged signal are stored before
+either is notified.
+
+The manager keeps the user's presence in three states: absent (inactive
+or locked), present for less than three seconds, and present. A lock
+screen inside the session comes up about a second after the session is
+activated again, so a user who has only just come back is not yet taken
+as there to answer anything. A timer, owned by the presence alone, marks
+the end of that time. The end-session phase skips clients already silent
+only when the user is not settled present, as it did for an inactive
+session.
+
+Assisted-by: Claude Code:claude-opus-5-5
+---
+--- a/cinnamon-session/csm-consolekit.c
++++ b/cinnamon-session/csm-consolekit.c
+@@ -68,7 +68,8 @@ struct _CsmConsolekitPrivate
+ 
+ enum {
+         PROP_0,
+-        PROP_ACTIVE
++        PROP_ACTIVE,
++        PROP_LOCKED
+ };
+ 
+ static void csm_consolekit_system_init (CsmSystemInterface *iface);
+@@ -132,6 +133,9 @@ csm_consolekit_set_property (GObject
+         case PROP_ACTIVE:
+                 self->priv->is_active = g_value_get_boolean (value);
+                 break;
++        case PROP_LOCKED:
++                /* ConsoleKit does not tell us; never locked */
++                break;
+         default:
+                 G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+         }
+@@ -149,6 +153,9 @@ csm_consolekit_get_property (GObject
+         case PROP_ACTIVE:
+                 g_value_set_boolean (value, self->priv->is_active);
+                 break;
++        case PROP_LOCKED:
++                g_value_set_boolean (value, FALSE);
++                break;
+         default:
+                 G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+                 break;
+@@ -167,6 +174,7 @@ csm_consolekit_class_init (CsmConsolekit
+         object_class->finalize = csm_consolekit_finalize;
+ 
+         g_object_class_override_property (object_class, PROP_ACTIVE, "active");
++        g_object_class_override_property (object_class, PROP_LOCKED, "locked");
+ 
+         g_type_class_add_private (manager_class, sizeof (CsmConsolekitPrivate));
+ }
+--- a/cinnamon-session/csm-manager.c
++++ b/cinnamon-session/csm-manager.c
+@@ -72,6 +72,12 @@
+  */
+ #define CSM_MANAGER_PHASE_TIMEOUT 30 /* seconds */
+ 
++/* How long the user must have been in front of the session (it is active
++ * and not locked) before an end-session request counts them as there to
++ * answer it. Unity's lock screen sets LockedHint about 1.2 s after the
++ * session is activated again; this outlasts that. */
++#define CSM_MANAGER_PRESENCE_SETTLE 3000 /* milliseconds */
++
+ #define GDM_FLEXISERVER_COMMAND "gdmflexiserver"
+ #define GDM_FLEXISERVER_ARGS    "--startnew Standard"
+ 
+@@ -108,6 +114,13 @@ typedef enum
+         CSM_MANAGER_LOGOUT_SHUTDOWN_INTERACT
+ } CsmManagerLogoutType;
+ 
++typedef enum
++{
++        CSM_MANAGER_USER_ABSENT,     /* inactive or locked */
++        CSM_MANAGER_USER_UNSETTLED,  /* present, for less than the settle time */
++        CSM_MANAGER_USER_SETTLED
++} CsmManagerUserPresence;
++
+ struct CsmManagerPrivate
+ {
+         gboolean                failsafe;
+@@ -152,6 +165,9 @@ struct CsmManagerPrivate
+         GSettings              *lockdown_settings;
+ 
+         CsmSystem              *system;
++        /* UNSETTLED if and only if settle_timeout_id != 0 */
++        CsmManagerUserPresence  user_presence;
++        guint                   settle_timeout_id;
+ 
+         GDBusProxy             *bus_proxy;
+         GDBusConnection        *connection;
+@@ -213,6 +229,9 @@ static void     on_shell_dialog_signal (
+ static gboolean open_shell_dialog (CsmManager      *manager,
+                                    CsmLogoutAction  action,
+                                    GError         **error);
++static void     on_system_presence_changed (CsmSystem  *system,
++                                            GParamSpec *pspec,
++                                            CsmManager *manager);
+ static void     launch_gtk_dialog (CsmManager *manager,
+                                    DialogMode  mode);
+ static void     request_logout (CsmManager *manager, CsmManagerLogoutMode mode);
+@@ -914,13 +933,11 @@ static void
+ do_phase_end_session (CsmManager *manager)
+ {
+         ClientEndSessionData data;
+-        gboolean             active = TRUE;
+-
+-        g_object_get (manager->priv->system, "active", &active, NULL);
+ 
+         data.manager = manager;
+         data.flags = 0;
+-        data.skip_silent = ! active || manager->priv->terminating;
++        data.skip_silent = manager->priv->user_presence != CSM_MANAGER_USER_SETTLED ||
++                           manager->priv->terminating;
+         data.n_skipped = 0;
+ 
+         close_end_session_dialog (manager);
+@@ -3768,7 +3785,15 @@ csm_manager_dispose (GObject *object)
+                 manager->priv->lockdown_settings = NULL;
+         }
+ 
++        if (manager->priv->settle_timeout_id != 0) {
++                g_source_remove (manager->priv->settle_timeout_id);
++                manager->priv->settle_timeout_id = 0;
++        }
++
+         if (manager->priv->system != NULL) {
++                g_signal_handlers_disconnect_by_func (manager->priv->system,
++                                                      on_system_presence_changed,
++                                                      manager);
+                 g_object_unref (manager->priv->system);
+                 manager->priv->system = NULL;
+         }
+@@ -3882,6 +3907,75 @@ idle_timeout_get_mapping (GValue *value,
+         return TRUE;
+ }
+ 
++static gboolean
++system_is_present (CsmManager *manager)
++{
++        gboolean active = TRUE;
++        gboolean locked = FALSE;
++
++        g_object_get (manager->priv->system, "active", &active, "locked", &locked, NULL);
++
++        return active && ! locked;
++}
++
++static const char *
++user_presence_name (CsmManagerUserPresence presence)
++{
++        switch (presence) {
++        case CSM_MANAGER_USER_ABSENT:
++                return "absent";
++        case CSM_MANAGER_USER_UNSETTLED:
++                return "present, not settled";
++        default:
++                return "present";
++        }
++}
++
++static gboolean
++on_presence_settled (CsmManager *manager)
++{
++        /* first: a presence change from inside what follows must not
++         * remove the source being dispatched */
++        manager->priv->settle_timeout_id = 0;
++
++        g_warn_if_fail (manager->priv->user_presence == CSM_MANAGER_USER_UNSETTLED);
++        manager->priv->user_presence = CSM_MANAGER_USER_SETTLED;
++        g_debug ("CsmManager: the user is %s", user_presence_name (manager->priv->user_presence));
++
++        return G_SOURCE_REMOVE;
++}
++
++/* "active" or "locked" changed. Only a change of presence (active and not
++ * locked) counts; the settle timer belongs to it alone. */
++static void
++on_system_presence_changed (CsmSystem  *system,
++                            GParamSpec *pspec,
++                            CsmManager *manager)
++{
++        gboolean present = system_is_present (manager);
++
++        if (present == (manager->priv->user_presence != CSM_MANAGER_USER_ABSENT))
++                return;
++
++        if (manager->priv->settle_timeout_id != 0) {
++                g_source_remove (manager->priv->settle_timeout_id);
++                manager->priv->settle_timeout_id = 0;
++        }
++
++        if (present) {
++                manager->priv->user_presence = CSM_MANAGER_USER_UNSETTLED;
++                manager->priv->settle_timeout_id = g_timeout_add (CSM_MANAGER_PRESENCE_SETTLE,
++                                                                  (GSourceFunc) on_presence_settled,
++                                                                  manager);
++        } else {
++                manager->priv->user_presence = CSM_MANAGER_USER_ABSENT;
++        }
++        g_debug ("CsmManager: the user is %s", user_presence_name (manager->priv->user_presence));
++
++        g_warn_if_fail ((manager->priv->user_presence == CSM_MANAGER_USER_UNSETTLED) ==
++                        (manager->priv->settle_timeout_id != 0));
++}
++
+ static void
+ csm_manager_init (CsmManager *manager)
+ {
+@@ -3916,6 +4010,13 @@ csm_manager_init (CsmManager *manager)
+                                   "session-removed",
+                                   G_CALLBACK (csm_manager_terminate),
+                                   manager);
++
++        manager->priv->user_presence = system_is_present (manager) ? CSM_MANAGER_USER_SETTLED
++                                                                   : CSM_MANAGER_USER_ABSENT;
++        g_signal_connect (manager->priv->system, "notify::active",
++                          G_CALLBACK (on_system_presence_changed), manager);
++        g_signal_connect (manager->priv->system, "notify::locked",
++                          G_CALLBACK (on_system_presence_changed), manager);
+ }
+ 
+ static gboolean
+--- a/cinnamon-session/csm-system.c
++++ b/cinnamon-session/csm-system.c
+@@ -54,6 +54,16 @@ csm_system_default_init (CsmSystemInterf
+                                                                    TRUE,
+                                                                    G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+ 
++        /* Whether the session is locked (logind's Session.LockedHint). A
++         * locked session is not one the user is in front of, even when it
++         * is the active one. FALSE until a backend knows better. */
++        g_object_interface_install_property (iface,
++                                             g_param_spec_boolean ("locked",
++                                                                   "Locked",
++                                                                   "Whether the session is locked",
++                                                                   FALSE,
++                                                                   G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
++
+         signals [REQUEST_FAILED] =
+                 g_signal_new ("request-failed",
+                               CSM_TYPE_SYSTEM,
+@@ -102,6 +112,16 @@ csm_system_error_quark (void)
+         return error_quark;
+ }
+ 
++/* Re-read "active" and "locked" from the backend now, for a caller that
++ * blocked the main loop (a synchronous D-Bus call) while their change
++ * signals may have been queued. */
++void
++csm_system_refresh_presence (CsmSystem *system)
++{
++        if (CSM_SYSTEM_GET_IFACE (system)->refresh_presence != NULL)
++                CSM_SYSTEM_GET_IFACE (system)->refresh_presence (system);
++}
++
+ gboolean
+ csm_system_can_switch_user (CsmSystem *system)
+ {
+--- a/cinnamon-session/csm-system.h
++++ b/cinnamon-session/csm-system.h
+@@ -70,6 +70,7 @@ struct _CsmSystemInterface
+         void     (* remove_inhibitor) (CsmSystem        *system,
+                                        const gchar      *id);
+         gboolean (* is_last_session_for_user) (CsmSystem *system);
++        void     (* refresh_presence) (CsmSystem *system);
+ };
+ 
+ enum _CsmSystemError {
+@@ -113,6 +114,8 @@ gboolean   csm_system_is_login_session (
+ 
+ gboolean   csm_system_is_last_session_for_user (CsmSystem *system);
+ 
++void       csm_system_refresh_presence (CsmSystem *system);
++
+ void       csm_system_add_inhibitor    (CsmSystem        *system,
+                                         const gchar      *id,
+                                         CsmInhibitorFlag  flags);
+--- a/cinnamon-session/csm-systemd.c
++++ b/cinnamon-session/csm-systemd.c
+@@ -60,6 +60,7 @@ struct _CsmSystemdPrivate
+         gchar           *session_path;
+         GDBusProxy      *session_proxy;
+         gboolean         is_active;
++        gboolean         is_locked;
+ 
+         GSList          *inhibitors;
+         gint             inhibit_fd;
+@@ -112,7 +113,8 @@ csm_systemd_finalize (GObject *object)
+ 
+ enum {
+         PROP_0,
+-        PROP_ACTIVE
++        PROP_ACTIVE,
++        PROP_LOCKED
+ };
+ 
+ static void
+@@ -127,6 +129,9 @@ csm_systemd_set_property (GObject      *
+         case PROP_ACTIVE:
+                 self->priv->is_active = g_value_get_boolean (value);
+                 break;
++        case PROP_LOCKED:
++                self->priv->is_locked = g_value_get_boolean (value);
++                break;
+         default:
+                 G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+         }
+@@ -144,34 +149,121 @@ csm_systemd_get_property (GObject    *ob
+         case PROP_ACTIVE:
+                 g_value_set_boolean (value, self->priv->is_active);
+                 break;
++        case PROP_LOCKED:
++                g_value_set_boolean (value, self->priv->is_locked);
++                break;
+         default:
+                 G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
+         }
+ }
+ 
+-/* logind's Session.Active changed: the session became, or stopped being,
+- * the active one on its seat (a VT switch, fast user switching). */
++/* Store a boolean property of the session and notify on a change. */
++static void
++set_session_flag (CsmSystemd  *manager,
++                  const char  *property,
++                  gboolean     value)
++{
++        gboolean *field;
++
++        if (g_strcmp0 (property, "Active") == 0)
++                field = &manager->priv->is_active;
++        else
++                field = &manager->priv->is_locked;
++
++        if (*field == value)
++                return;
++
++        g_debug ("logind session %s: %s is now %s",
++                 manager->priv->session_id, property, value ? "yes" : "no");
++        *field = value;
++        g_object_notify (G_OBJECT (manager),
++                         field == &manager->priv->is_active ? "active" : "locked");
++}
++
++/* A property named in a PropertiesChanged signal, by value or as
++ * invalidated; an invalidated one is read from the proxy's cache, and kept
++ * as it was when the cache has nothing. */
++static void
++update_session_flag (CsmSystemd  *manager,
++                     GVariant    *changed,
++                     GStrv        invalidated,
++                     const char  *property)
++{
++        GVariant *v;
++
++        v = g_variant_lookup_value (changed, property, G_VARIANT_TYPE_BOOLEAN);
++        if (v == NULL && invalidated != NULL &&
++            g_strv_contains ((const char * const *) invalidated, property))
++                v = g_dbus_proxy_get_cached_property (manager->priv->session_proxy, property);
++        if (v == NULL)
++                return;
++
++        set_session_flag (manager, property, g_variant_get_boolean (v));
++        g_variant_unref (v);
++}
++
++/* logind's Session.Active or LockedHint changed: the session became, or
++ * stopped being, the active one on its seat (a VT switch, fast user
++ * switching), or was locked or unlocked. Both are stored before either is
++ * notified, so a listener sees one consistent pair. */
+ static void
+ session_proxy_properties_changed (GDBusProxy *proxy,
+                                   GVariant   *changed,
+                                   GStrv       invalidated,
+                                   CsmSystemd *manager)
+ {
+-        GVariant *v;
+-        gboolean active;
++        g_object_freeze_notify (G_OBJECT (manager));
++        update_session_flag (manager, changed, invalidated, "Active");
++        update_session_flag (manager, changed, invalidated, "LockedHint");
++        g_object_thaw_notify (G_OBJECT (manager));
++}
+ 
+-        v = g_variant_lookup_value (changed, "Active", G_VARIANT_TYPE_BOOLEAN);
+-        if (v == NULL)
++/* Read Active and LockedHint from logind now (Properties.GetAll), for a
++ * caller whose synchronous call kept the property signals from being
++ * dispatched. An error keeps the values as they are. */
++static void
++csm_systemd_refresh_presence (CsmSystem *system)
++{
++        CsmSystemd *manager = CSM_SYSTEMD (system);
++        GVariant *res, *props, *v;
++        GError *error = NULL;
++
++        if (manager->priv->session_proxy == NULL)
+                 return;
+-        active = g_variant_get_boolean (v);
+-        g_variant_unref (v);
+ 
+-        if (manager->priv->is_active != active) {
+-                g_debug ("logind session %s is now %s",
+-                         manager->priv->session_id, active ? "active" : "inactive");
+-                manager->priv->is_active = active;
+-                g_object_notify (G_OBJECT (manager), "active");
++        res = g_dbus_connection_call_sync (g_dbus_proxy_get_connection (manager->priv->session_proxy),
++                                           SD_NAME,
++                                           manager->priv->session_path,
++                                           "org.freedesktop.DBus.Properties",
++                                           "GetAll",
++                                           g_variant_new ("(s)", SD_SESSION_INTERFACE),
++                                           G_VARIANT_TYPE ("(a{sv})"),
++                                           G_DBUS_CALL_FLAGS_NONE,
++                                           1000,
++                                           NULL,
++                                           &error);
++        if (res == NULL) {
++                g_warning ("Could not read logind session %s: %s",
++                           manager->priv->session_id, error->message);
++                g_error_free (error);
++                return;
++        }
++
++        props = g_variant_get_child_value (res, 0);
++        g_object_freeze_notify (G_OBJECT (manager));
++        v = g_variant_lookup_value (props, "Active", G_VARIANT_TYPE_BOOLEAN);
++        if (v != NULL) {
++                set_session_flag (manager, "Active", g_variant_get_boolean (v));
++                g_variant_unref (v);
++        }
++        v = g_variant_lookup_value (props, "LockedHint", G_VARIANT_TYPE_BOOLEAN);
++        if (v != NULL) {
++                set_session_flag (manager, "LockedHint", g_variant_get_boolean (v));
++                g_variant_unref (v);
+         }
++        g_object_thaw_notify (G_OBJECT (manager));
++        g_variant_unref (props);
++        g_variant_unref (res);
+ }
+ 
+ /* The display session of this user, when this process is not in a
+@@ -347,6 +439,7 @@ csm_systemd_class_init (CsmSystemdClass
+         object_class->set_property = csm_systemd_set_property;
+ 
+         g_object_class_override_property (object_class, PROP_ACTIVE, "active");
++        g_object_class_override_property (object_class, PROP_LOCKED, "locked");
+ 
+         g_type_class_add_private (manager_class, sizeof (CsmSystemdPrivate));
+ }
+@@ -446,6 +539,11 @@ csm_systemd_init (CsmSystemd *manager)
+                         manager->priv->is_active = g_variant_get_boolean (v);
+                         g_variant_unref (v);
+                 }
++                v = g_dbus_proxy_get_cached_property (manager->priv->session_proxy, "LockedHint");
++                if (v != NULL) {
++                        manager->priv->is_locked = g_variant_get_boolean (v);
++                        g_variant_unref (v);
++                }
+                 g_signal_connect (manager->priv->session_proxy, "g-properties-changed",
+                                   G_CALLBACK (session_proxy_properties_changed), manager);
+         }
+@@ -1097,6 +1195,7 @@ csm_systemd_system_init (CsmSystemInterf
+         iface->add_inhibitor = csm_systemd_add_inhibitor;
+         iface->remove_inhibitor = csm_systemd_remove_inhibitor;
+         iface->is_last_session_for_user = csm_systemd_is_last_session_for_user;
++        iface->refresh_presence = csm_systemd_refresh_presence;
+ }
+ 
+ CsmSystemd *

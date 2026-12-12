@@ -1,0 +1,272 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Sat, 12 Dec 2026 16:42:10 +0000
+Subject: csm-manager.c: Decide an end-session query only when the user has
+ settled
+
+The grace period of an inactive session (clients that have not answered
+the end-session query get one phase timeout more, then are left behind)
+applied only to a logout requested without confirmation. It now applies
+to every request that is not forced, whenever nobody is in front of the
+session: a reboot, a shutdown and a logout that asks for confirmation
+too.
+
+While the user is arriving - present for less than the settle time - the
+query's outcome is deferred: no "Not responding" inhibitor is added and
+no dialog is opened, since a lock screen may still come up. Once the
+user has settled, or has left again, the query is decided at once. A
+late reply that arrives during the grace period no longer decides early
+when the outcome would need a dialog; the grace period decides when it
+ends. A logout that needs nobody's answer goes on as before.
+
+Assisted-by: Claude Code:claude-opus-5-5
+---
+--- a/cinnamon-session/csm-manager.c
++++ b/cinnamon-session/csm-manager.c
+@@ -143,6 +143,13 @@ struct CsmManagerPrivate
+         GSList                 *query_clients;
+         guint                   query_timeout_id;
+         gboolean                query_grace_used;
++        /* The query's outcome waits for the user's presence to settle (or
++         * for them to leave): the settle timer or the change re-runs it. */
++        gboolean                query_deferred;
++        /* Depth of the query decision functions running now, and whether
++         * the user's presence changed meanwhile. */
++        int                     deciding;
++        gboolean                presence_changed_while_deciding;
+         GSList                 *silent_clients;
+         /* The session is being ended from outside (SIGTERM, logind removed
+          * the session): end it as a logout and let nothing undo that. */
+@@ -229,6 +236,8 @@ static void     on_shell_dialog_signal (
+ static gboolean open_shell_dialog (CsmManager      *manager,
+                                    CsmLogoutAction  action,
+                                    GError         **error);
++static void     query_reevaluate (CsmManager *manager);
++static const char *user_presence_name (CsmManagerUserPresence presence);
+ static void     on_system_presence_changed (CsmSystem  *system,
+                                             GParamSpec *pspec,
+                                             CsmManager *manager);
+@@ -561,6 +570,7 @@ end_phase (CsmManager *manager)
+ 
+         g_slist_free (manager->priv->query_clients);
+         manager->priv->query_clients = NULL;
++        manager->priv->query_deferred = FALSE;
+ 
+         g_slist_free (manager->priv->next_query_clients);
+         manager->priv->next_query_clients = NULL;
+@@ -1190,6 +1200,7 @@ cancel_end_session_full (CsmManager *man
+         g_debug ("CsmManager: Cancelling the end of session");
+ 
+         silent_clients_clear (manager);
++        manager->priv->query_deferred = FALSE;
+ 
+         /* remove the dialog before we remove the inhibitors, else the dialog
+          * will activate itself automatically when the last inhibitor will be
+@@ -1492,19 +1503,83 @@ end_session_or_report_inhibitors (CsmMan
+ 
+ 
+ static void
++deciding_enter (CsmManager *manager)
++{
++        manager->priv->deciding++;
++}
++
++static void
++deciding_leave (CsmManager *manager)
++{
++        g_return_if_fail (manager->priv->deciding > 0);
++
++        if (--manager->priv->deciding > 0)
++                return;
++
++        if (manager->priv->presence_changed_while_deciding) {
++                manager->priv->presence_changed_while_deciding = FALSE;
++                if (manager->priv->phase == CSM_MANAGER_PHASE_QUERY_END_SESSION &&
++                    (manager->priv->query_deferred || manager->priv->shell_dialog_open))
++                        g_warning ("CsmManager: the user's presence changed while an end-session request "
++                                   "was being decided, and the request is still waiting");
++        }
++}
++
++/* A logout that needs nobody's answer: nothing inhibits it and no dialog
++ * is wanted or open. */
++static gboolean
++end_session_is_silent_logout (CsmManager *manager)
++{
++        return manager->priv->logout_type == CSM_MANAGER_LOGOUT_LOGOUT &&
++               ! manager->priv->shell_dialog_wanted &&
++               ! manager->priv->shell_dialog_open &&
++               ! csm_manager_is_logout_inhibited (manager);
++}
++
++static void
+ query_end_session_complete (CsmManager *manager)
+ {
+ 
+         g_debug ("CsmManager: query end session complete");
+ 
++        deciding_enter (manager);
++
++        if (manager->priv->logout_mode != CSM_MANAGER_LOGOUT_MODE_FORCE &&
++            ! manager->priv->terminating &&
++            ! end_session_is_silent_logout (manager)) {
++                if (manager->priv->user_presence == CSM_MANAGER_USER_ABSENT &&
++                    manager->priv->query_grace_used &&
++                    manager->priv->query_timeout_id > 0) {
++                        /* a late reply while nobody is there: the grace
++                         * period decides when it ends */
++                        deciding_leave (manager);
++                        return;
++                }
++                if (manager->priv->user_presence == CSM_MANAGER_USER_UNSETTLED) {
++                        /* the user is arriving: decide once they have
++                         * settled, or have left again */
++                        g_debug ("CsmManager: deferring the end-session decision until the user's presence settles");
++                        manager->priv->query_deferred = TRUE;
++                        if (manager->priv->query_timeout_id > 0) {
++                                g_source_remove (manager->priv->query_timeout_id);
++                                manager->priv->query_timeout_id = 0;
++                        }
++                        deciding_leave (manager);
++                        return;
++                }
++        }
++
+         /* Remove the timeout since this can be called from outside the timer
+          * and we don't want to have it called twice */
+         if (manager->priv->query_timeout_id > 0) {
+                 g_source_remove (manager->priv->query_timeout_id);
+                 manager->priv->query_timeout_id = 0;
+         }
++        manager->priv->query_deferred = FALSE;
+ 
+         end_session_or_report_inhibitors (manager);
++
++        deciding_leave (manager);
+ }
+ 
+ static guint32
+@@ -1533,31 +1608,42 @@ static gboolean
+ _on_query_end_session_timeout (CsmManager *manager)
+ {
+         GSList  *l;
+-        gboolean active = TRUE;
++        gboolean active;
+ 
+         manager->priv->query_timeout_id = 0;
+ 
+         g_debug ("CsmManager: query end session timed out");
+ 
+-        if (manager->priv->terminating)
+-                g_object_get (manager->priv->system, "active", &active, NULL);
++        deciding_enter (manager);
+ 
+-        if (manager->priv->logout_mode == CSM_MANAGER_LOGOUT_MODE_NO_CONFIRMATION
++        if (manager->priv->logout_mode != CSM_MANAGER_LOGOUT_MODE_FORCE
++            && ! manager->priv->terminating
+             && manager->priv->query_clients != NULL) {
+-                g_object_get (manager->priv->system, "active", &active, NULL);
++                if (manager->priv->user_presence == CSM_MANAGER_USER_UNSETTLED) {
++                        /* the user is arriving: the clients that have not
++                         * replied are judged once they have settled */
++                        g_debug ("CsmManager: deferring the end-session decision until the user's presence settles");
++                        manager->priv->query_deferred = TRUE;
++                        deciding_leave (manager);
++                        return FALSE;
++                }
+ 
+-                /* Nobody can answer a dialog in an inactive session: give the
+-                 * clients that have not replied one phase timeout more, then
+-                 * end the session without waiting for them. */
+-                if (! active && ! manager->priv->query_grace_used) {
++                /* Nobody can answer a dialog in a session nobody is in front
++                 * of: give the clients that have not replied one phase
++                 * timeout more, then go on without waiting for them. */
++                if (manager->priv->user_presence == CSM_MANAGER_USER_ABSENT &&
++                    ! manager->priv->query_grace_used) {
+                         manager->priv->query_grace_used = TRUE;
+                         manager->priv->query_timeout_id = g_timeout_add_seconds (CSM_MANAGER_PHASE_TIMEOUT,
+                                                                                  (GSourceFunc)_on_query_end_session_timeout,
+                                                                                  manager);
++                        deciding_leave (manager);
+                         return FALSE;
+                 }
+         }
+ 
++        active = manager->priv->user_presence == CSM_MANAGER_USER_SETTLED;
++
+         for (l = manager->priv->query_clients; l != NULL; l = l->next) {
+                 guint         cookie;
+                 CsmInhibitor *inhibitor;
+@@ -1606,9 +1692,35 @@ _on_query_end_session_timeout (CsmManage
+ 
+         query_end_session_complete (manager);
+ 
++        deciding_leave (manager);
++
+         return FALSE;
+ }
+ 
++/* Run the query's decision again now: the user's presence settled, or they
++ * left, while it was deferred or waiting. */
++static void
++query_reevaluate (CsmManager *manager)
++{
++        manager->priv->query_deferred = FALSE;
++
++        if (manager->priv->phase != CSM_MANAGER_PHASE_QUERY_END_SESSION)
++                return;
++
++        g_debug ("CsmManager: deciding the end-session request again, the user is %s",
++                 user_presence_name (manager->priv->user_presence));
++
++        if (manager->priv->query_timeout_id > 0) {
++                g_source_remove (manager->priv->query_timeout_id);
++                manager->priv->query_timeout_id = 0;
++        }
++
++        if (manager->priv->query_clients != NULL)
++                _on_query_end_session_timeout (manager);
++        else
++                query_end_session_complete (manager);
++}
++
+ static void
+ do_phase_query_end_session (CsmManager *manager)
+ {
+@@ -3942,6 +4054,18 @@ on_presence_settled (CsmManager *manager
+         manager->priv->user_presence = CSM_MANAGER_USER_SETTLED;
+         g_debug ("CsmManager: the user is %s", user_presence_name (manager->priv->user_presence));
+ 
++        /* Only a query that is waiting is decided now; otherwise its own
++         * one-second timer decides, so its clients get their full time. */
++        if (manager->priv->phase == CSM_MANAGER_PHASE_QUERY_END_SESSION &&
++            (manager->priv->query_deferred ||
++             (manager->priv->query_grace_used && manager->priv->query_timeout_id > 0) ||
++             manager->priv->shell_dialog_open)) {
++                if (manager->priv->deciding > 0)
++                        manager->priv->presence_changed_while_deciding = TRUE;
++                else
++                        query_reevaluate (manager);
++        }
++
+         return G_SOURCE_REMOVE;
+ }
+ 
+@@ -3974,6 +4098,17 @@ on_system_presence_changed (CsmSystem  *
+ 
+         g_warn_if_fail ((manager->priv->user_presence == CSM_MANAGER_USER_UNSETTLED) ==
+                         (manager->priv->settle_timeout_id != 0));
++
++        if (manager->priv->deciding > 0) {
++                /* recorded; the decision in progress reads the state itself */
++                manager->priv->presence_changed_while_deciding = TRUE;
++                return;
++        }
++
++        if (! present &&
++            manager->priv->phase == CSM_MANAGER_PHASE_QUERY_END_SESSION &&
++            manager->priv->query_deferred)
++                query_reevaluate (manager);
+ }
+ 
+ static void

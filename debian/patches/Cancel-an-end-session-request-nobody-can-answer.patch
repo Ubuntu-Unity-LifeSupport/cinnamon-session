@@ -1,0 +1,816 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Sat, 12 Dec 2026 16:42:10 +0000
+Subject: csm-manager, csm-system: Cancel an end-session request nobody can answer
+
+A request that needs a confirmation dialog, made while nobody is in
+front of the session (switched away, or the screen locked), opened a
+dialog nobody could see. When the shell could not show it, the request
+was dropped some 25 seconds later and stale dialogs were waiting when
+the user came back.
+
+Such a request is now cancelled cleanly at the end of its query, with a
+warning that names what was asked, by whom, why it was cancelled and
+what was in its way. A reboot or shutdown that needs no dialog goes on
+only if logind (or ConsoleKit2) would act on it without asking anyone;
+otherwise it is cancelled too, instead of logging the user out and
+leaving the machine up. A dialog the user already saw in front of the
+session is left to their answer; it is decided again once they are back.
+If the shell that had the dialog open goes away, the request is
+cancelled. When every client leaves during such a request, the session
+ends as a logout. Forced requests and a session ended from outside are
+not affected.
+
+Assisted-by: Claude Code:claude-opus-5-5
+---
+--- a/cinnamon-session/csm-consolekit.c
++++ b/cinnamon-session/csm-consolekit.c
+@@ -608,6 +608,57 @@ csm_consolekit_is_login_session (CsmSyst
+         return ret;
+ }
+ 
++
++/* CanPowerOff/CanReboot, where only "yes" means no one would be asked. An
++ * error or a timeout counts as no. */
++static gboolean
++csm_consolekit_can_unattended (GDBusProxy  *proxy,
++                               const char  *method,
++                               char       **answer)
++{
++        GVariant *res;
++        GError *error = NULL;
++        gchar *rv = NULL;
++
++        if (proxy == NULL) {
++                *answer = g_strdup ("ConsoleKit is not available");
++                return FALSE;
++        }
++
++        res = g_dbus_proxy_call_sync (proxy,
++                                      method,
++                                      NULL,
++                                      G_DBUS_CALL_FLAGS_NONE,
++                                      5000,
++                                      NULL,
++                                      &error);
++        if (res == NULL) {
++                *answer = g_strdup_printf ("%s failed: %s", method, error->message);
++                g_error_free (error);
++                return FALSE;
++        }
++
++        g_variant_get (res, "(s)", &rv);
++        g_variant_unref (res);
++        *answer = rv;
++
++        return g_strcmp0 (rv, "yes") == 0;
++}
++
++static gboolean
++csm_consolekit_can_stop_unattended (CsmSystem  *system,
++                                    char      **answer)
++{
++        return csm_consolekit_can_unattended (CSM_CONSOLEKIT (system)->priv->ck_proxy, "CanPowerOff", answer);
++}
++
++static gboolean
++csm_consolekit_can_restart_unattended (CsmSystem  *system,
++                                       char      **answer)
++{
++        return csm_consolekit_can_unattended (CSM_CONSOLEKIT (system)->priv->ck_proxy, "CanReboot", answer);
++}
++
+ static gboolean
+ csm_consolekit_can_suspend (CsmSystem *system)
+ {
+@@ -884,6 +935,8 @@ csm_consolekit_system_init (CsmSystemInt
+         iface->add_inhibitor = csm_consolekit_add_inhibitor;
+         iface->remove_inhibitor = csm_consolekit_remove_inhibitor;
+         iface->is_last_session_for_user = csm_consolekit_is_last_session_for_user;
++        iface->can_stop_unattended = csm_consolekit_can_stop_unattended;
++        iface->can_restart_unattended = csm_consolekit_can_restart_unattended;
+ }
+ 
+ CsmConsolekit *
+--- a/cinnamon-session/csm-manager.c
++++ b/cinnamon-session/csm-manager.c
+@@ -184,6 +184,11 @@ struct CsmManagerPrivate
+         GDBusProxy             *shell_dialog_proxy;
+         gboolean                shell_dialog_wanted;
+         gboolean                shell_dialog_open;
++        /* the unique name that had the shell's dialog when it was opened */
++        char                   *shell_dialog_owner;
++        /* who asked for the end-session request now running, for the log */
++        char                   *requester;
++        guint                   requester_generation;
+ 
+         CsmLogoutAction         dialog_action;
+ 
+@@ -237,6 +242,16 @@ static gboolean open_shell_dialog (CsmMa
+                                    CsmLogoutAction  action,
+                                    GError         **error);
+ static void     query_reevaluate (CsmManager *manager);
++static void     cancel_end_session_unattended (CsmManager *manager,
++                                               const char *reason);
++static gboolean system_is_present (CsmManager *manager);
++static void     deciding_enter (CsmManager *manager);
++static void     deciding_leave (CsmManager *manager);
++static void     last_client_gone (CsmManager *manager);
++static void     on_shell_dialog_owner_changed (GDBusProxy *proxy,
++                                               GParamSpec *pspec,
++                                               CsmManager *manager);
++static const char *logout_type_name (CsmManagerLogoutType type);
+ static const char *user_presence_name (CsmManagerUserPresence presence);
+ static void     on_system_presence_changed (CsmSystem  *system,
+                                             GParamSpec *pspec,
+@@ -1201,6 +1216,9 @@ cancel_end_session_full (CsmManager *man
+ 
+         silent_clients_clear (manager);
+         manager->priv->query_deferred = FALSE;
++        g_clear_pointer (&manager->priv->requester, g_free);
++        g_clear_pointer (&manager->priv->shell_dialog_owner, g_free);
++        manager->priv->requester_generation++;
+ 
+         /* remove the dialog before we remove the inhibitors, else the dialog
+          * will activate itself automatically when the last inhibitor will be
+@@ -1437,23 +1455,144 @@ emit_inhibitor_info_to_dialog (CsmManage
+     csm_exported_dialog_emit_inhibitors_changed (manager->priv->dialog_skeleton, dialog_inhibit_info);
+ }
+ 
++static const char *
++logout_type_name (CsmManagerLogoutType type)
++{
++        switch (type) {
++        case CSM_MANAGER_LOGOUT_LOGOUT:
++                return "logout";
++        case CSM_MANAGER_LOGOUT_REBOOT:
++        case CSM_MANAGER_LOGOUT_REBOOT_INTERACT:
++                return "reboot";
++        case CSM_MANAGER_LOGOUT_SHUTDOWN:
++        case CSM_MANAGER_LOGOUT_SHUTDOWN_INTERACT:
++                return "shutdown";
++        default:
++                return "end of session";
++        }
++}
++
++static gboolean
++logout_type_is_reboot (CsmManagerLogoutType type)
++{
++        return type == CSM_MANAGER_LOGOUT_REBOOT || type == CSM_MANAGER_LOGOUT_REBOOT_INTERACT;
++}
++
++static gboolean
++logout_type_is_shutdown (CsmManagerLogoutType type)
++{
++        return type == CSM_MANAGER_LOGOUT_SHUTDOWN || type == CSM_MANAGER_LOGOUT_SHUTDOWN_INTERACT;
++}
++
++/* Whether the system would reboot or power off now for the request
++ * without asking anyone. *reason gets why not; g_free it. */
++static gboolean
++system_would_act_unattended (CsmManager  *manager,
++                             char       **reason)
++{
++        gboolean reboot = logout_type_is_reboot (manager->priv->logout_type);
++        char *answer = NULL;
++        gboolean yes;
++
++        yes = reboot ? csm_system_can_restart_unattended (manager->priv->system, &answer)
++                     : csm_system_can_stop_unattended (manager->priv->system, &answer);
++        g_debug ("CsmManager: unattended %s: %s", reboot ? "reboot" : "power off", answer);
++        *reason = yes ? NULL : g_strdup_printf ("the system would not %s without asking (%s)",
++                                                reboot ? "reboot" : "power off", answer);
++        g_free (answer);
++
++        return yes;
++}
++
++static gboolean
++append_logout_inhibitor (const char   *id,
++                         CsmInhibitor *inhibitor,
++                         GString      *out)
++{
++        const char *client_id = csm_inhibitor_peek_client_id (inhibitor);
++
++        if ((csm_inhibitor_peek_flags (inhibitor) & CSM_INHIBITOR_FLAG_LOGOUT) == 0)
++                return FALSE;
++
++        g_string_append_printf (out, "%s%s (%s%s)", out->len > 0 ? ", " : "",
++                                csm_inhibitor_peek_app_id (inhibitor),
++                                ! IS_STRING_EMPTY (client_id) ? "client: " : "",
++                                csm_inhibitor_peek_reason (inhibitor));
++        return FALSE;
++}
++
++/* Cancel the request because nobody is in front of the session to answer
++ * it (or the system would not act on it unattended), and say so: what was
++ * asked, by whom, why it is cancelled and what was in its way. */
++static void
++cancel_end_session_unattended (CsmManager *manager,
++                               const char *reason)
++{
++        GString *blockers = g_string_new (NULL);
++        GSList *l;
++
++        csm_store_foreach (manager->priv->inhibitors, (CsmStoreFunc) append_logout_inhibitor, blockers);
++        for (l = manager->priv->silent_clients; l != NULL; l = l->next) {
++                CsmClient *client = (CsmClient *) csm_store_lookup (manager->priv->clients, l->data);
++                char *name = client != NULL ? csm_client_get_app_name (client) : NULL;
++
++                g_string_append_printf (blockers, "%s%s (not responding)", blockers->len > 0 ? ", " : "",
++                                        ! IS_STRING_EMPTY (name) ? name : (const char *) l->data);
++                g_free (name);
++        }
++
++        g_warning ("Cancelling the %s requested by %s: %s. In its way: %s",
++                   logout_type_name (manager->priv->logout_type),
++                   manager->priv->requester != NULL ? manager->priv->requester : "an unknown caller",
++                   reason,
++                   blockers->len > 0 ? blockers->str : "nothing");
++        g_string_free (blockers, TRUE);
++
++        cancel_end_session (manager);
++}
++
++/* Every client left while a reboot or shutdown was being queried and
++ * nobody is in front of the session: there is nothing left to cancel to,
++ * so end it as a logout unless the request needs nobody's answer and the
++ * system would act on it unasked. */
++static void
++last_client_gone (CsmManager *manager)
++{
++        char *reason = NULL;
++
++        if (manager->priv->phase != CSM_MANAGER_PHASE_QUERY_END_SESSION ||
++            manager->priv->logout_mode == CSM_MANAGER_LOGOUT_MODE_FORCE ||
++            manager->priv->terminating ||
++            manager->priv->user_presence == CSM_MANAGER_USER_SETTLED ||
++            ! (logout_type_is_reboot (manager->priv->logout_type) ||
++               logout_type_is_shutdown (manager->priv->logout_type)))
++                return;
++
++        if (manager->priv->shell_dialog_wanted ||
++            manager->priv->shell_dialog_open ||
++            csm_manager_is_logout_inhibited (manager))
++                reason = g_strdup ("the request needs confirmation");
++        else if (system_would_act_unattended (manager, &reason))
++                return;
++
++        g_warning ("Every client left during the %s requested by %s and nobody can answer it (%s); "
++                   "logging out instead",
++                   logout_type_name (manager->priv->logout_type),
++                   manager->priv->requester != NULL ? manager->priv->requester : "an unknown caller",
++                   reason);
++        g_free (reason);
++        manager->priv->logout_type = CSM_MANAGER_LOGOUT_LOGOUT;
++}
++
+ static void
+-end_session_or_report_inhibitors (CsmManager *manager)
++end_session_or_report_inhibitors_real (CsmManager *manager)
+ {
+         CsmLogoutAction action;
+-
+-        if (! manager->priv->shell_dialog_wanted &&
+-            ! csm_manager_is_logout_inhibited (manager)) {
+-                /* A request that asked for confirmation waits for the
+-                 * shell's answer even when nothing inhibits it any more:
+-                 * the shell's dialog is asked again, now without
+-                 * inhibitors. */
+-                if (! (manager->priv->shell_dialog_open &&
+-                       manager->priv->logout_mode == CSM_MANAGER_LOGOUT_MODE_NORMAL)) {
+-                        end_phase (manager);
+-                        return;
+-                }
+-        }
++        /* Forced requests and a session ended from outside go on as before;
++         * the rest is decided by whether anyone is there to answer. */
++        gboolean unattended = manager->priv->logout_mode != CSM_MANAGER_LOGOUT_MODE_FORCE &&
++                              ! manager->priv->terminating &&
++                              manager->priv->user_presence != CSM_MANAGER_USER_SETTLED;
+ 
+         switch (manager->priv->logout_type) {
+         case CSM_MANAGER_LOGOUT_LOGOUT:
+@@ -1474,6 +1613,40 @@ end_session_or_report_inhibitors (CsmMan
+                 break;
+         }
+ 
++        /* The shell's dialog is up and nobody is in front of it: the answer
++         * belongs to the user who saw it. Nothing happens by itself; this is
++         * decided again once they are back and settled. */
++        if (unattended && manager->priv->shell_dialog_open) {
++                g_debug ("CsmManager: the shell's end-session dialog is open and nobody is in front of it; waiting");
++                emit_inhibitor_info_to_dialog (manager, action);
++                return;
++        }
++
++        if (! manager->priv->shell_dialog_wanted &&
++            ! csm_manager_is_logout_inhibited (manager)) {
++                /* A request that asked for confirmation waits for the
++                 * shell's answer even when nothing inhibits it any more:
++                 * the shell's dialog is asked again, now without
++                 * inhibitors. */
++                if (! (manager->priv->shell_dialog_open &&
++                       manager->priv->logout_mode == CSM_MANAGER_LOGOUT_MODE_NORMAL)) {
++                        char *reason = NULL;
++
++                        /* Nobody would confirm a prompt from the system
++                         * either: go on only if it would act unasked. */
++                        if (unattended &&
++                            (logout_type_is_reboot (manager->priv->logout_type) ||
++                             logout_type_is_shutdown (manager->priv->logout_type)) &&
++                            ! system_would_act_unattended (manager, &reason)) {
++                                cancel_end_session_unattended (manager, reason);
++                                g_free (reason);
++                                return;
++                        }
++                        end_phase (manager);
++                        return;
++                }
++        }
++
+         /* The inhibitors go to the end-session dialog. When there is none -
+          * a logout requested without confirmation, with neither Cinnamon nor
+          * the Gtk dialog running - nobody would hear about them and the
+@@ -1481,6 +1654,16 @@ end_session_or_report_inhibitors (CsmMan
+         if (manager->priv->shell_dialog_wanted || !end_session_dialog_is_shown (manager)) {
+                 GError *error = NULL;
+ 
++                if (unattended) {
++                        gboolean active = TRUE;
++
++                        g_object_get (manager->priv->system, "active", &active, NULL);
++                        cancel_end_session_unattended (manager,
++                                                       active ? "the session is locked and the request needs confirmation"
++                                                              : "the session is inactive and the request needs confirmation");
++                        return;
++                }
++
+                 /* As gnome-session does: the shell asks the user, now that
+                  * the inhibitors are known, and answers with a signal. */
+                 manager->priv->shell_dialog_wanted = FALSE;
+@@ -1492,6 +1675,19 @@ end_session_or_report_inhibitors (CsmMan
+                 g_warning ("Failed to open the shell's end-session dialog, falling back to Gtk end-session dialog: %s",
+                            error->message);
+                 g_error_free (error);
++
++                /* The open may have blocked while the user left: the change
++                 * signals are still queued, so ask logind now. */
++                if (manager->priv->logout_mode != CSM_MANAGER_LOGOUT_MODE_FORCE &&
++                    ! manager->priv->terminating &&
++                    (! csm_system_refresh_presence (manager->priv->system) ||
++                     ! system_is_present (manager))) {
++                        cancel_end_session_unattended (manager,
++                                                       "the shell's end-session dialog did not answer and "
++                                                       "the session is not in front any more");
++                        return;
++                }
++
+                 launch_gtk_dialog (manager,
+                                    action == CSM_LOGOUT_ACTION_LOGOUT ? DIALOG_MODE_LOGOUT :
+                                    action == CSM_LOGOUT_ACTION_REBOOT ? DIALOG_MODE_REBOOT :
+@@ -1501,6 +1697,14 @@ end_session_or_report_inhibitors (CsmMan
+         emit_inhibitor_info_to_dialog (manager, action);
+ }
+ 
++static void
++end_session_or_report_inhibitors (CsmManager *manager)
++{
++        deciding_enter (manager);
++        end_session_or_report_inhibitors_real (manager);
++        deciding_leave (manager);
++}
++
+ 
+ static void
+ deciding_enter (CsmManager *manager)
+@@ -2441,6 +2645,82 @@ csm_manager_is_autostart_condition_handl
+         return TRUE;
+ }
+ 
++typedef struct {
++        CsmManager *manager;
++        guint       generation;
++        char       *caller;
++} RequesterLookup;
++
++static void
++on_requester_pid (GObject      *source,
++                  GAsyncResult *result,
++                  gpointer      user_data)
++{
++        RequesterLookup *lookup = user_data;
++        GVariant *ret;
++
++        ret = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source), result, NULL);
++        /* only for the request it was asked for */
++        if (ret != NULL && lookup->generation == lookup->manager->priv->requester_generation) {
++                guint32 pid;
++                char *path, *comm = NULL;
++
++                g_variant_get (ret, "(u)", &pid);
++                path = g_strdup_printf ("/proc/%u/comm", pid);
++                if (g_file_get_contents (path, &comm, NULL, NULL))
++                        g_strstrip (comm);
++
++                g_free (lookup->manager->priv->requester);
++                lookup->manager->priv->requester = g_strdup_printf ("%s, pid %u (%s)", lookup->caller, pid,
++                                                                    comm != NULL ? comm : "?");
++                g_debug ("CsmManager: requested by %s", lookup->manager->priv->requester);
++                g_free (path);
++                g_free (comm);
++        }
++        g_clear_pointer (&ret, g_variant_unref);
++
++        g_object_unref (lookup->manager);
++        g_free (lookup->caller);
++        g_free (lookup);
++}
++
++/* Remember who asked for the end-session request being started, for the
++ * log; the pid and command name of the D-Bus caller follow asynchronously. */
++static void
++record_requester (CsmManager            *manager,
++                  GDBusMethodInvocation *invocation,
++                  const char            *what)
++{
++        const char *sender = invocation != NULL ? g_dbus_method_invocation_get_sender (invocation) : NULL;
++        RequesterLookup *lookup;
++
++        manager->priv->requester_generation++;
++        g_free (manager->priv->requester);
++        manager->priv->requester = sender != NULL ? g_strdup_printf ("%s from %s", what, sender)
++                                                  : g_strdup (what);
++        g_debug ("CsmManager: requested by %s", manager->priv->requester);
++
++        if (sender == NULL || manager->priv->connection == NULL)
++                return;
++
++        lookup = g_new0 (RequesterLookup, 1);
++        lookup->manager = g_object_ref (manager);
++        lookup->generation = manager->priv->requester_generation;
++        lookup->caller = g_strdup (manager->priv->requester);
++        g_dbus_connection_call (manager->priv->connection,
++                                "org.freedesktop.DBus",
++                                "/org/freedesktop/DBus",
++                                "org.freedesktop.DBus",
++                                "GetConnectionUnixProcessID",
++                                g_variant_new ("(s)", sender),
++                                G_VARIANT_TYPE ("(u)"),
++                                G_DBUS_CALL_FLAGS_NONE,
++                                1000,
++                                NULL,
++                                on_requester_pid,
++                                lookup);
++}
++
+ static gboolean
+ csm_manager_shutdown (CsmExportedManager    *skeleton,
+                       GDBusMethodInvocation *invocation,
+@@ -2466,6 +2746,7 @@ csm_manager_shutdown (CsmExportedManager
+                 return TRUE;
+         }
+ 
++        record_requester (manager, invocation, "Shutdown");
+         show_shutdown_dialog (manager, FALSE);
+ 
+         csm_exported_manager_complete_shutdown (skeleton,
+@@ -2499,6 +2780,7 @@ csm_manager_reboot (CsmExportedManager
+                 return TRUE;
+         }
+  
++        record_requester (manager, invocation, "Reboot");
+         show_shutdown_dialog (manager, TRUE);
+ 
+         csm_exported_manager_complete_reboot (skeleton,
+@@ -2559,6 +2841,10 @@ csm_manager_logout_dbus (CsmExportedMana
+         case CSM_MANAGER_LOGOUT_MODE_NORMAL:
+         case CSM_MANAGER_LOGOUT_MODE_NO_CONFIRMATION:
+         case CSM_MANAGER_LOGOUT_MODE_FORCE:
++                record_requester (manager, invocation,
++                                  logout_mode == CSM_MANAGER_LOGOUT_MODE_NORMAL ? "Logout(0)" :
++                                  logout_mode == CSM_MANAGER_LOGOUT_MODE_NO_CONFIRMATION ? "Logout(1)" :
++                                                                                         "Logout(2)");
+                 user_logout (manager, logout_mode);
+                 break;
+         default:
+@@ -2607,6 +2893,7 @@ csm_manager_request_shutdown (CsmExporte
+                 return TRUE;
+         }
+ 
++        record_requester (manager, invocation, "RequestShutdown");
+         request_shutdown (manager);
+ 
+         csm_exported_manager_complete_request_shutdown (skeleton,
+@@ -2631,6 +2918,7 @@ csm_manager_request_reboot (CsmExportedM
+                 return TRUE;
+         }
+ 
++        record_requester (manager, invocation, "RequestReboot");
+         request_reboot (manager);
+ 
+         csm_exported_manager_complete_request_reboot (skeleton,
+@@ -2831,6 +3119,7 @@ remove_clients_for_connection (CsmManage
+         if (manager->priv->phase >= CSM_MANAGER_PHASE_QUERY_END_SESSION
+             && csm_store_size (manager->priv->clients) == 0) {
+                 g_debug ("CsmManager: last client disconnected - exiting");
++                last_client_gone (manager);
+                 end_phase (manager);
+         }
+ }
+@@ -3134,6 +3423,10 @@ register_manager (CsmManager *manager)
+                                   "g-signal",
+                                   G_CALLBACK (on_shell_dialog_signal),
+                                   manager);
++                g_signal_connect (manager->priv->shell_dialog_proxy,
++                                  "notify::g-name-owner",
++                                  G_CALLBACK (on_shell_dialog_owner_changed),
++                                  manager);
+         }
+ 
+         skeleton = G_DBUS_INTERFACE_SKELETON (csm_exported_manager_skeleton_new ());
+@@ -3216,6 +3509,7 @@ on_client_disconnected (CsmClient  *clie
+         if (manager->priv->phase >= CSM_MANAGER_PHASE_QUERY_END_SESSION
+             && csm_store_size (manager->priv->clients) == 0) {
+                 g_debug ("CsmManager: last client disconnected - exiting");
++                last_client_gone (manager);
+                 end_phase (manager);
+         }
+ }
+@@ -3574,6 +3868,17 @@ on_xsmp_client_logout_request (CsmXSMPCl
+ 
+         error = NULL;
+ 
++        if (manager->priv->phase == CSM_MANAGER_PHASE_RUNNING) {
++                char *app = csm_client_get_app_name (CSM_CLIENT (client));
++                char *what = g_strdup_printf ("an XSMP logout request from %s (%s)",
++                                              csm_client_peek_id (CSM_CLIENT (client)),
++                                              app != NULL ? app : "?");
++
++                record_requester (manager, NULL, what);
++                g_free (what);
++                g_free (app);
++        }
++
+         csm_manager_logout (manager, logout_mode, &error);
+         if (error != NULL) {
+                 g_warning ("Unable to logout: %s", error->message);
+@@ -3901,6 +4206,8 @@ csm_manager_dispose (GObject *object)
+                 g_source_remove (manager->priv->settle_timeout_id);
+                 manager->priv->settle_timeout_id = 0;
+         }
++        g_clear_pointer (&manager->priv->requester, g_free);
++        g_clear_pointer (&manager->priv->shell_dialog_owner, g_free);
+ 
+         if (manager->priv->system != NULL) {
+                 g_signal_handlers_disconnect_by_func (manager->priv->system,
+@@ -4599,6 +4906,34 @@ shell_dialog_available (CsmManager *mana
+     return owner != NULL;
+ }
+ 
++/* The shell that had the dialog open went away, or handed its name to
++ * another process (unity --replace): nobody will answer that dialog. */
++static void
++on_shell_dialog_owner_changed (GDBusProxy *proxy,
++                               GParamSpec *pspec,
++                               CsmManager *manager)
++{
++    char *owner;
++    gboolean gone;
++
++    if (manager->priv->terminating ||
++        ! manager->priv->shell_dialog_open ||
++        manager->priv->phase != CSM_MANAGER_PHASE_QUERY_END_SESSION) {
++        return;
++    }
++
++    owner = g_dbus_proxy_get_name_owner (proxy);
++    gone = g_strcmp0 (owner, manager->priv->shell_dialog_owner) != 0;
++    g_free (owner);
++
++    if (! gone) {
++        return;
++    }
++
++    manager->priv->shell_dialog_open = FALSE;
++    cancel_end_session_unattended (manager, "the shell's end-session dialog went away");
++}
++
+ static void
+ on_shell_dialog_signal (GDBusProxy  *proxy,
+                         const gchar *sender_name,
+@@ -4619,6 +4954,13 @@ on_shell_dialog_signal (GDBusProxy  *pro
+     manager->priv->shell_dialog_open = FALSE;
+ 
+     if (g_strcmp0 (signal_name, "Canceled") == 0) {
++        if (manager->priv->user_presence != CSM_MANAGER_USER_SETTLED) {
++            /* Unity's lock screen cancels the dialog it had open */
++            g_message ("The shell cancelled the %s requested by %s while the user was %s",
++                       logout_type_name (manager->priv->logout_type),
++                       manager->priv->requester != NULL ? manager->priv->requester : "an unknown caller",
++                       user_presence_name (manager->priv->user_presence));
++        }
+         cancel_end_session_full (manager, TRUE);
+         return;
+     }
+@@ -4698,6 +5040,17 @@ open_shell_dialog (CsmManager      *mana
+ 
+     g_variant_unref (ret);
+ 
++    /* The owner Open went to, from the proxy's cache: an owner change
++     * during the call is still queued and is seen as one afterwards. */
++    g_free (manager->priv->shell_dialog_owner);
++    manager->priv->shell_dialog_owner = g_dbus_proxy_get_name_owner (manager->priv->shell_dialog_proxy);
++    if (manager->priv->shell_dialog_owner == NULL) {
++        manager->priv->shell_dialog_open = FALSE;
++        g_set_error (error, G_DBUS_ERROR, G_DBUS_ERROR_NAME_HAS_NO_OWNER,
++                     "the shell's end-session dialog has no owner after Open");
++        return FALSE;
++    }
++
+     return TRUE;
+ }
+ 
+--- a/cinnamon-session/csm-system.c
++++ b/cinnamon-session/csm-system.c
+@@ -114,12 +114,39 @@ csm_system_error_quark (void)
+ 
+ /* Re-read "active" and "locked" from the backend now, for a caller that
+  * blocked the main loop (a synchronous D-Bus call) while their change
+- * signals may have been queued. */
+-void
++ * signals may have been queued. FALSE if they could not be read. */
++gboolean
+ csm_system_refresh_presence (CsmSystem *system)
+ {
+-        if (CSM_SYSTEM_GET_IFACE (system)->refresh_presence != NULL)
+-                CSM_SYSTEM_GET_IFACE (system)->refresh_presence (system);
++        if (CSM_SYSTEM_GET_IFACE (system)->refresh_presence == NULL)
++                return FALSE;
++        return CSM_SYSTEM_GET_IFACE (system)->refresh_presence (system);
++}
++
++/* Whether the system would power off (restart) for this user now without
++ * asking anyone: only a plain "yes" counts, unlike csm_system_can_stop(),
++ * which also counts an answer that needs authorization. *answer gets the
++ * backend's answer, or why there is none; g_free it. */
++gboolean
++csm_system_can_stop_unattended (CsmSystem  *system,
++                                char      **answer)
++{
++        if (CSM_SYSTEM_GET_IFACE (system)->can_stop_unattended == NULL) {
++                *answer = g_strdup ("not supported");
++                return FALSE;
++        }
++        return CSM_SYSTEM_GET_IFACE (system)->can_stop_unattended (system, answer);
++}
++
++gboolean
++csm_system_can_restart_unattended (CsmSystem  *system,
++                                   char      **answer)
++{
++        if (CSM_SYSTEM_GET_IFACE (system)->can_restart_unattended == NULL) {
++                *answer = g_strdup ("not supported");
++                return FALSE;
++        }
++        return CSM_SYSTEM_GET_IFACE (system)->can_restart_unattended (system, answer);
+ }
+ 
+ gboolean
+--- a/cinnamon-session/csm-system.h
++++ b/cinnamon-session/csm-system.h
+@@ -70,7 +70,11 @@ struct _CsmSystemInterface
+         void     (* remove_inhibitor) (CsmSystem        *system,
+                                        const gchar      *id);
+         gboolean (* is_last_session_for_user) (CsmSystem *system);
+-        void     (* refresh_presence) (CsmSystem *system);
++        gboolean (* refresh_presence) (CsmSystem *system);
++        gboolean (* can_stop_unattended)    (CsmSystem  *system,
++                                             char      **answer);
++        gboolean (* can_restart_unattended) (CsmSystem  *system,
++                                             char      **answer);
+ };
+ 
+ enum _CsmSystemError {
+@@ -114,7 +118,13 @@ gboolean   csm_system_is_login_session (
+ 
+ gboolean   csm_system_is_last_session_for_user (CsmSystem *system);
+ 
+-void       csm_system_refresh_presence (CsmSystem *system);
++gboolean   csm_system_refresh_presence (CsmSystem *system);
++
++gboolean   csm_system_can_stop_unattended    (CsmSystem  *system,
++                                              char      **answer);
++
++gboolean   csm_system_can_restart_unattended (CsmSystem  *system,
++                                              char      **answer);
+ 
+ void       csm_system_add_inhibitor    (CsmSystem        *system,
+                                         const gchar      *id,
+--- a/cinnamon-session/csm-systemd.c
++++ b/cinnamon-session/csm-systemd.c
+@@ -220,8 +220,8 @@ session_proxy_properties_changed (GDBusP
+ 
+ /* Read Active and LockedHint from logind now (Properties.GetAll), for a
+  * caller whose synchronous call kept the property signals from being
+- * dispatched. An error keeps the values as they are. */
+-static void
++ * dispatched. An error keeps the values as they are and returns FALSE. */
++static gboolean
+ csm_systemd_refresh_presence (CsmSystem *system)
+ {
+         CsmSystemd *manager = CSM_SYSTEMD (system);
+@@ -229,7 +229,7 @@ csm_systemd_refresh_presence (CsmSystem
+         GError *error = NULL;
+ 
+         if (manager->priv->session_proxy == NULL)
+-                return;
++                return FALSE;
+ 
+         res = g_dbus_connection_call_sync (g_dbus_proxy_get_connection (manager->priv->session_proxy),
+                                            SD_NAME,
+@@ -246,7 +246,7 @@ csm_systemd_refresh_presence (CsmSystem
+                 g_warning ("Could not read logind session %s: %s",
+                            manager->priv->session_id, error->message);
+                 g_error_free (error);
+-                return;
++                return FALSE;
+         }
+ 
+         props = g_variant_get_child_value (res, 0);
+@@ -264,6 +264,8 @@ csm_systemd_refresh_presence (CsmSystem
+         g_object_thaw_notify (G_OBJECT (manager));
+         g_variant_unref (props);
+         g_variant_unref (res);
++
++        return TRUE;
+ }
+ 
+ /* The display session of this user, when this process is not in a
+@@ -550,6 +552,57 @@ csm_systemd_init (CsmSystemd *manager)
+ 
+ }
+ 
++
++/* CanPowerOff/CanReboot, where only "yes" means no one would be asked. An
++ * error or a timeout counts as no. */
++static gboolean
++csm_systemd_can_unattended (GDBusProxy  *proxy,
++                            const char  *method,
++                            char       **answer)
++{
++        GVariant *res;
++        GError *error = NULL;
++        gchar *rv = NULL;
++
++        if (proxy == NULL) {
++                *answer = g_strdup ("logind is not available");
++                return FALSE;
++        }
++
++        res = g_dbus_proxy_call_sync (proxy,
++                                      method,
++                                      NULL,
++                                      G_DBUS_CALL_FLAGS_NONE,
++                                      5000,
++                                      NULL,
++                                      &error);
++        if (res == NULL) {
++                *answer = g_strdup_printf ("%s failed: %s", method, error->message);
++                g_error_free (error);
++                return FALSE;
++        }
++
++        g_variant_get (res, "(s)", &rv);
++        g_variant_unref (res);
++        *answer = rv;
++
++        return g_strcmp0 (rv, "yes") == 0;
++}
++
++static gboolean
++csm_systemd_can_stop_unattended (CsmSystem  *system,
++                                 char      **answer)
++{
++        return csm_systemd_can_unattended (CSM_SYSTEMD (system)->priv->sd_proxy, "CanPowerOff", answer);
++}
++
++static gboolean
++csm_systemd_can_restart_unattended (CsmSystem  *system,
++                                    char      **answer)
++{
++        return csm_systemd_can_unattended (CSM_SYSTEMD (system)->priv->sd_proxy, "CanReboot", answer);
++}
++
+ static void
+ take_shutdown_inhibitor (CsmSystemd *manager)
+ {
+@@ -1196,6 +1249,8 @@ csm_systemd_system_init (CsmSystemInterf
+         iface->remove_inhibitor = csm_systemd_remove_inhibitor;
+         iface->is_last_session_for_user = csm_systemd_is_last_session_for_user;
+         iface->refresh_presence = csm_systemd_refresh_presence;
++        iface->can_stop_unattended = csm_systemd_can_stop_unattended;
++        iface->can_restart_unattended = csm_systemd_can_restart_unattended;
+ }
+ 
+ CsmSystemd *
