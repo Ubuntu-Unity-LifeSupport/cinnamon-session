@@ -1,0 +1,374 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Sat, 12 Dec 2026 04:49:37 +0000
+Subject: Leave autostart entries to systemd when the session file asks
+
+A session file with X-Unity-AutostartBySystemd=true (Unity's) puts the
+session manager in a mode where systemd's xdg-autostart generator is
+the launcher of the autostart entries. In that mode cinnamon-session
+starts only entries with X-systemd-skip=true and without
+X-GNOME-HiddenUnderSystemd=true, so no entry is launched twice; and
+OnlyShowIn/NotShowIn are matched against each name of the desktop list
+(Unity:Unity7:ubuntu) in order, as GLib does for XDG_CURRENT_DESKTOP,
+instead of against the whole string. The GNOME fallback stays.
+
+Without the key nothing changes.
+
+A unit test (meson test autostart-skip) compares the per-name match
+with GLib's own and checks the skip rules.
+
+Assisted-by: Claude Code:claude-opus-5-5
+---
+--- a/cinnamon-session/csm-autostart-app.c
++++ b/cinnamon-session/csm-autostart-app.c
+@@ -31,6 +31,7 @@
+ #include <gio/gdesktopappinfo.h>
+ 
+ #include "csm-autostart-app.h"
++#include "csm-autostart-skip.h"
+ #include "csm-util.h"
+ 
+ enum {
+@@ -137,14 +138,23 @@ is_disabled (CsmApp *app)
+                 return TRUE;
+         }
+ 
++        if (csm_autostart_skip_get_enabled () &&
++            csm_autostart_skip_left_to_systemd (priv->app_info)) {
++                g_debug ("app %s is left to systemd",
++                         csm_app_peek_id (app));
++                return TRUE;
++        }
++
+         /* Check OnlyShowIn/NotShowIn/TryExec */
+         current_desktop = csm_util_get_current_desktop ();
+         g_desktop_app_info_set_desktop_env (current_desktop);
+         if (current_desktop != NULL &&
+             !g_desktop_app_info_get_show_in (G_DESKTOP_APP_INFO (priv->app_info),
+                                              "GNOME") &&
+-            !g_desktop_app_info_get_show_in (G_DESKTOP_APP_INFO (priv->app_info),
+-                                             current_desktop)) {
++            (csm_autostart_skip_get_enabled ()
++             ? !csm_autostart_skip_show_in (priv->app_info, current_desktop)
++             : !g_desktop_app_info_get_show_in (G_DESKTOP_APP_INFO (priv->app_info),
++                                                current_desktop))) {
+                         g_debug ("app %s not for %s",
+                                  csm_app_peek_id (app), current_desktop);
+                 return TRUE;
+--- /dev/null
++++ b/cinnamon-session/csm-autostart-skip.c
+@@ -0,0 +1,70 @@
++/* csm-autostart-skip.c
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License as
++ * published by the Free Software Foundation; either version 2 of the
++ * License, or (at your option) any later version.
++ */
++
++#include "csm-autostart-skip.h"
++
++static gboolean skip_enabled = FALSE;
++
++void
++csm_autostart_skip_set_enabled (gboolean enabled)
++{
++        skip_enabled = enabled;
++}
++
++gboolean
++csm_autostart_skip_get_enabled (void)
++{
++        return skip_enabled;
++}
++
++/* The entry is launched by systemd's xdg-autostart generator: it is not
++ * X-systemd-skip, or it is hidden from the session manager under systemd. */
++gboolean
++csm_autostart_skip_left_to_systemd (GDesktopAppInfo *info)
++{
++        if (!g_desktop_app_info_get_boolean (info, CSM_AUTOSTART_SKIP_SYSTEMD_KEY))
++                return TRUE;
++
++        return g_desktop_app_info_get_boolean (info, CSM_AUTOSTART_SKIP_HIDDEN_KEY);
++}
++
++/* OnlyShowIn/NotShowIn against a colon-separated desktop list, name by
++ * name in order, as g_desktop_app_info_get_show_in() does for
++ * XDG_CURRENT_DESKTOP. */
++gboolean
++csm_autostart_skip_show_in (GDesktopAppInfo *info,
++                            const char      *desktops)
++{
++        gchar   **names;
++        gchar   **only_show_in;
++        gchar   **not_show_in;
++        gboolean  result;
++        int       i;
++
++        names = g_strsplit (desktops, ":", -1);
++        only_show_in = g_desktop_app_info_get_string_list (info, "OnlyShowIn", NULL);
++        not_show_in = g_desktop_app_info_get_string_list (info, "NotShowIn", NULL);
++
++        result = only_show_in == NULL;
++        for (i = 0; names[i] != NULL; i++) {
++                if (only_show_in != NULL && g_strv_contains ((const gchar * const *) only_show_in, names[i])) {
++                        result = TRUE;
++                        break;
++                }
++                if (not_show_in != NULL && g_strv_contains ((const gchar * const *) not_show_in, names[i])) {
++                        result = FALSE;
++                        break;
++                }
++        }
++
++        g_strfreev (names);
++        g_strfreev (only_show_in);
++        g_strfreev (not_show_in);
++
++        return result;
++}
+--- /dev/null
++++ b/cinnamon-session/csm-autostart-skip.h
+@@ -0,0 +1,31 @@
++/* csm-autostart-skip.h
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License as
++ * published by the Free Software Foundation; either version 2 of the
++ * License, or (at your option) any later version.
++ */
++
++#ifndef __CSM_AUTOSTART_SKIP_H__
++#define __CSM_AUTOSTART_SKIP_H__
++
++#include <gio/gdesktopappinfo.h>
++
++G_BEGIN_DECLS
++
++/* Session file key: systemd's xdg-autostart generator launches the
++ * autostart entries, cinnamon-session only those systemd skips. */
++#define CSM_AUTOSTART_SKIP_SESSION_KEY "X-Unity-AutostartBySystemd"
++#define CSM_AUTOSTART_SKIP_SYSTEMD_KEY "X-systemd-skip"
++#define CSM_AUTOSTART_SKIP_HIDDEN_KEY  "X-GNOME-HiddenUnderSystemd"
++
++void     csm_autostart_skip_set_enabled    (gboolean enabled);
++gboolean csm_autostart_skip_get_enabled    (void);
++
++gboolean csm_autostart_skip_left_to_systemd (GDesktopAppInfo *info);
++gboolean csm_autostart_skip_show_in         (GDesktopAppInfo *info,
++                                             const char      *desktops);
++
++G_END_DECLS
++
++#endif /* __CSM_AUTOSTART_SKIP_H__ */
+--- a/cinnamon-session/csm-session-fill.c
++++ b/cinnamon-session/csm-session-fill.c
+@@ -22,6 +22,7 @@
+ #include <config.h>
+ 
+ #include "csm-session-fill.h"
++#include "csm-autostart-skip.h"
+ 
+ #include "csm-system.h"
+ #include "csm-manager.h"
+@@ -501,6 +502,11 @@ csm_session_fill (CsmManager  *manager,
+ 
+         set_xdg_current_desktop (keyfile);
+ 
++        csm_autostart_skip_set_enabled (g_key_file_get_boolean (keyfile,
++                                                                CSM_KEYFILE_SESSION_GROUP,
++                                                                CSM_AUTOSTART_SKIP_SESSION_KEY,
++                                                                NULL));
++
+         load_standard_apps (manager, keyfile);
+ 
+         g_key_file_free (keyfile);
+--- a/cinnamon-session/meson.build
++++ b/cinnamon-session/meson.build
+@@ -30,6 +30,7 @@ endforeach
+ cinnamon_session_sources = [
+   'csm-app.c',
+   'csm-autostart-app.c',
++  'csm-autostart-skip.c',
+   'csm-client.c',
+   'csm-consolekit.c',
+   'csm-dbus-client.c',
+@@ -105,3 +106,10 @@ foreach unit: units
+   )
+ endforeach
+ 
++test('autostart-skip',
++  executable('test-autostart-skip',
++    [ 'test-autostart-skip.c', 'csm-autostart-skip.c' ],
++    dependencies: [ gio, gio_unix, glib ],
++    include_directories: [ rootInclude ],
++  ),
++)
+--- /dev/null
++++ b/cinnamon-session/test-autostart-skip.c
+@@ -0,0 +1,165 @@
++/* test-autostart-skip.c: the X-Unity-AutostartBySystemd rules.
++ *
++ * Without an argument: per-name OnlyShowIn/NotShowIn against GLib's own
++ * g_desktop_app_info_get_show_in() for XDG_CURRENT_DESKTOP, and the
++ * X-systemd-skip/X-GNOME-HiddenUnderSystemd rules.
++ * With a directory: prints, for each .desktop file in it, the decision of
++ * is_disabled()'s desktop checks without and with the session key.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License as
++ * published by the Free Software Foundation; either version 2 of the
++ * License, or (at your option) any later version.
++ */
++
++#include <glib.h>
++#include <gio/gdesktopappinfo.h>
++
++#include "csm-autostart-skip.h"
++
++#define DESKTOPS "Unity:Unity7:ubuntu"
++
++static GDesktopAppInfo *
++info_from_keyfile (GKeyFile *keyfile)
++{
++        /* only the keys under test: the programs need not be installed */
++        g_key_file_remove_key (keyfile, G_KEY_FILE_DESKTOP_GROUP, G_KEY_FILE_DESKTOP_KEY_TRY_EXEC, NULL);
++        g_key_file_set_string (keyfile, G_KEY_FILE_DESKTOP_GROUP, G_KEY_FILE_DESKTOP_KEY_EXEC, "true");
++        return g_desktop_app_info_new_from_keyfile (keyfile);
++}
++
++static GDesktopAppInfo *
++info_from_data (const char *keys)
++{
++        GKeyFile        *keyfile;
++        GDesktopAppInfo *info;
++        char            *data;
++
++        data = g_strdup_printf ("[Desktop Entry]\nType=Application\nName=t\nExec=true\n%s", keys);
++        keyfile = g_key_file_new ();
++        g_assert_true (g_key_file_load_from_data (keyfile, data, -1, G_KEY_FILE_NONE, NULL));
++        info = info_from_keyfile (keyfile);
++        g_assert_nonnull (info);
++        g_key_file_unref (keyfile);
++        g_free (data);
++        return info;
++}
++
++/* is_disabled()'s desktop checks, as in csm-autostart-app.c */
++static const char *
++decision (GDesktopAppInfo *info, gboolean skip)
++{
++        if (skip && csm_autostart_skip_left_to_systemd (info))
++                return "left-to-systemd";
++        if (!g_desktop_app_info_get_show_in (info, "GNOME") &&
++            (skip ? !csm_autostart_skip_show_in (info, DESKTOPS)
++                  : !g_desktop_app_info_get_show_in (info, DESKTOPS)))
++                return "not-for";
++        return "started";
++}
++
++static void
++test_show_in_matches_glib (void)
++{
++        const char *lists[] = { NULL, "", "Unity;", "Unity7;", "ubuntu;", "GNOME;", "XFCE;", "XFCE;Unity;",
++                                "Unity7;GNOME;", "ubuntu;Unity;", "KDE;LXQt;" };
++        guint o, n;
++
++        for (o = 0; o < G_N_ELEMENTS (lists); o++) {
++                for (n = 0; n < G_N_ELEMENTS (lists); n++) {
++                        GDesktopAppInfo *info;
++                        char            *keys;
++
++                        keys = g_strdup_printf ("%s%s%s%s%s%s",
++                                                lists[o] ? "OnlyShowIn=" : "", lists[o] ? lists[o] : "", lists[o] ? "\n" : "",
++                                                lists[n] ? "NotShowIn=" : "", lists[n] ? lists[n] : "", lists[n] ? "\n" : "");
++                        info = info_from_data (keys);
++                        if (csm_autostart_skip_show_in (info, DESKTOPS) != g_desktop_app_info_get_show_in (info, NULL))
++                                g_error ("show_in differs from GLib for:\n%s", keys);
++                        g_object_unref (info);
++                        g_free (keys);
++                }
++        }
++}
++
++static void
++test_left_to_systemd (void)
++{
++        const struct { const char *keys; gboolean left; } cases[] = {
++                { "", TRUE },
++                { "X-systemd-skip=false\n", TRUE },
++                { "X-systemd-skip=true\n", FALSE },
++                { "X-systemd-skip=true\nX-GNOME-HiddenUnderSystemd=false\n", FALSE },
++                { "X-systemd-skip=true\nX-GNOME-HiddenUnderSystemd=true\n", TRUE },
++                { "X-GNOME-HiddenUnderSystemd=true\n", TRUE },
++        };
++        guint i;
++
++        for (i = 0; i < G_N_ELEMENTS (cases); i++) {
++                GDesktopAppInfo *info = info_from_data (cases[i].keys);
++
++                g_assert_cmpint (csm_autostart_skip_left_to_systemd (info), ==, cases[i].left);
++                g_object_unref (info);
++        }
++}
++
++static void
++test_off_by_default (void)
++{
++        g_assert_false (csm_autostart_skip_get_enabled ());
++}
++
++static int
++print_dir (const char *path)
++{
++        GDir       *dir;
++        GPtrArray  *names;
++        const char *name;
++        guint       i;
++
++        dir = g_dir_open (path, 0, NULL);
++        if (dir == NULL)
++                return 1;
++        names = g_ptr_array_new_with_free_func (g_free);
++        while ((name = g_dir_read_name (dir)) != NULL)
++                if (g_str_has_suffix (name, ".desktop"))
++                        g_ptr_array_add (names, g_strdup (name));
++        g_dir_close (dir);
++        g_ptr_array_sort_values (names, (GCompareFunc) g_strcmp0);
++
++        for (i = 0; i < names->len; i++) {
++                GKeyFile        *keyfile;
++                GDesktopAppInfo *info;
++                char            *file;
++
++                file = g_build_filename (path, g_ptr_array_index (names, i), NULL);
++                keyfile = g_key_file_new ();
++                if (!g_key_file_load_from_file (keyfile, file, G_KEY_FILE_NONE, NULL) ||
++                    (info = info_from_keyfile (keyfile)) == NULL) {
++                        g_print ("%s unreadable\n", (char *) g_ptr_array_index (names, i));
++                } else {
++                        g_print ("%s without-key=%s with-key=%s\n", (char *) g_ptr_array_index (names, i),
++                                 decision (info, FALSE), decision (info, TRUE));
++                        g_object_unref (info);
++                }
++                g_key_file_unref (keyfile);
++                g_free (file);
++        }
++        g_ptr_array_unref (names);
++        return 0;
++}
++
++int
++main (int argc, char **argv)
++{
++        g_setenv ("XDG_CURRENT_DESKTOP", DESKTOPS, TRUE);
++
++        if (argc == 2)
++                return print_dir (argv[1]);
++
++        g_test_init (&argc, &argv, NULL);
++        g_test_add_func ("/autostart-skip/off-by-default", test_off_by_default);
++        g_test_add_func ("/autostart-skip/show-in-matches-glib", test_show_in_matches_glib);
++        g_test_add_func ("/autostart-skip/left-to-systemd", test_left_to_systemd);
++        return g_test_run ();
++}
