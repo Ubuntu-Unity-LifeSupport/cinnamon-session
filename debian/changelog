@@ -1,3 +1,26 @@
+cinnamon-session (6.4.2-1+unity12) resolute; urgency=medium
+
+  * End-session requests nobody in front of the session can answer
+    (UNITY-20261017-003):
+    - d/p/Track-whether-the-session-is-present-and-settled.patch: the
+      session also counts as nobody being there while it is locked
+      (logind's LockedHint), and a user who has just come back is taken as
+      there only after three seconds.
+    - d/p/Decide-an-end-session-query-only-when-the-user-has-settled.patch:
+      the grace period for clients that do not answer applies to every
+      request that is not forced, not only to a logout without
+      confirmation; while the user is arriving, the query waits.
+    - d/p/Cancel-an-end-session-request-nobody-can-answer.patch: a request
+      that needs a confirmation dialog while nobody is in front of the
+      session is cancelled with a journal warning naming the request, the
+      caller and what was in its way, instead of opening a dialog nobody
+      can see; a reboot or shutdown without a dialog goes on only if logind
+      would act without asking. Behaviour change: with Unity's lock screen
+      up, such a request is cancelled at once instead of opening the
+      end-session dialog over the lock screen.
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Sat, 12 Dec 2026 16:43:14 +0000
+
 cinnamon-session (6.4.2-1+unity11) resolute; urgency=medium
 
   * d/p/Leave-autostart-entries-to-systemd-when-the-session-file-as.patch:
