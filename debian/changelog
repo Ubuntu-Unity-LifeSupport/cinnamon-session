@@ -1,3 +1,18 @@
+cinnamon-session (6.4.2-1+unity13) resolute; urgency=medium
+
+  * Autostart entries whose keys systemd's generator does not carry over
+    (UNITY-20261202-005, UNITY-20261202-004):
+    - d/p/Keep-the-autostart-entries-whose-keys-systemd-s-generator.patch:
+      with X-Unity-AutostartKeepsGnomeKeys=true in the session file, the
+      session manager starts the entries with X-GNOME-Autostart-enabled,
+      X-GNOME-Autostart-Delay or AutostartCondition itself, so an entry
+      turned off stays off, a delay is kept and a condition is followed;
+      cinnamon-session-autostart-generator skips systemd's units of those
+      entries in that session.
+    - d/cinnamon-session.install: install the generator.
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Mon, 21 Dec 2026 23:23:02 +0000
+
 cinnamon-session (6.4.2-1+unity12) resolute; urgency=medium
 
   * End-session requests nobody in front of the session can answer
