@@ -19,3 +19,4 @@ Leave-autostart-entries-to-systemd-when-the-session-file-as.patch
 Track-whether-the-session-is-present-and-settled.patch
 Decide-an-end-session-query-only-when-the-user-has-settled.patch
 Cancel-an-end-session-request-nobody-can-answer.patch
+Keep-the-autostart-entries-whose-keys-systemd-s-generator.patch

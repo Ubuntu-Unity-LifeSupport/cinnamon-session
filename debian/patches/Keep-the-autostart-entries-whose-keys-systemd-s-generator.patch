@@ -1,0 +1,1605 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Sun, 20 Dec 2026 06:15:32 +0000
+Subject: Keep the autostart entries whose keys systemd's generator loses
+
+With X-Unity-AutostartBySystemd=true, systemd's xdg-autostart generator
+launches the autostart entries. It does not carry over
+X-GNOME-Autostart-enabled, X-GNOME-Autostart-Delay or AutostartCondition
+(it needs gnome-systemd-autostart-condition, which no distribution
+ships), and it does not read .../gnome/autostart. A session file that
+also sets X-Unity-AutostartKeepsGnomeKeys=true makes the session manager
+keep those entries and apply its own handling: an entry turned off is
+not started, a delay is kept, a condition is followed, also when its
+setting changes during the session. The GNOME fallback of OnlyShowIn does
+not apply to them, as systemd did not apply it.
+
+A systemd user generator built from the same rule,
+cinnamon-session-autostart-generator, writes for each such entry an
+ExecCondition drop-in on the unit systemd makes of it, so the unit is
+skipped in that session's desktop and runs as before elsewhere. It finds
+the session files and autostart directories as the session manager does
+in that session, x11-common's per-session XDG directories included. The
+session-file lookup moves from csm-session-fill.c to csm-autostart-skip.c
+so both use it.
+
+The unit test covers the rule, the unit names against systemd-escape and
+the generator's drop-ins over a set of directories.
+
+Assisted-by: Claude Code:claude-opus-5-5
+---
+ cinnamon-session/csm-autostart-app.c       |  78 +-----
+ cinnamon-session/csm-autostart-generator.c | 307 ++++++++++++++++++++++
+ cinnamon-session/csm-autostart-skip.c      | 395 ++++++++++++++++++++++++++++-
+ cinnamon-session/csm-autostart-skip.h      |  37 +++
+ cinnamon-session/csm-session-fill.c        | 130 +---------
+ cinnamon-session/meson.build               |  10 +
+ cinnamon-session/test-autostart-skip.c     | 388 +++++++++++++++++++++++++++-
+ 7 files changed, 1135 insertions(+), 210 deletions(-)
+ create mode 100644 cinnamon-session/csm-autostart-generator.c
+
+diff --git a/cinnamon-session/csm-autostart-app.c b/cinnamon-session/csm-autostart-app.c
+index da82362..e6c864f 100644
+--- a/cinnamon-session/csm-autostart-app.c
++++ b/cinnamon-session/csm-autostart-app.c
+@@ -39,16 +39,6 @@ enum {
+         AUTOSTART_LAUNCH_ACTIVATE
+ };
+ 
+-enum {
+-        CSM_CONDITION_NONE           = 0,
+-        CSM_CONDITION_IF_EXISTS      = 1,
+-        CSM_CONDITION_UNLESS_EXISTS  = 2,
+-        CSM_CONDITION_GSETTINGS      = 4,
+-        CSM_CONDITION_IF_SESSION     = 5,
+-        CSM_CONDITION_UNLESS_SESSION = 6,
+-        CSM_CONDITION_UNKNOWN        = 7
+-};
+-
+ #define CSM_SESSION_CLIENT_DBUS_INTERFACE "org.cinnamon.SessionClient"
+ 
+ struct _CsmAutostartAppPrivate {
+@@ -149,8 +139,9 @@ is_disabled (CsmApp *app)
+         current_desktop = csm_util_get_current_desktop ();
+         g_desktop_app_info_set_desktop_env (current_desktop);
+         if (current_desktop != NULL &&
+-            !g_desktop_app_info_get_show_in (G_DESKTOP_APP_INFO (priv->app_info),
+-                                             "GNOME") &&
++            (!csm_autostart_skip_gnome_fallback (priv->app_info) ||
++             !g_desktop_app_info_get_show_in (G_DESKTOP_APP_INFO (priv->app_info),
++                                              "GNOME")) &&
+             (csm_autostart_skip_get_enabled ()
+              ? !csm_autostart_skip_show_in (priv->app_info, current_desktop)
+              : !g_desktop_app_info_get_show_in (G_DESKTOP_APP_INFO (priv->app_info),
+@@ -166,61 +157,6 @@ is_disabled (CsmApp *app)
+         return FALSE;
+ }
+ 
+-static gboolean
+-parse_condition_string (const char *condition_string,
+-                        guint      *condition_kindp,
+-                        char      **keyp)
+-{
+-        const char *space;
+-        const char *key;
+-        int         len;
+-        guint       kind;
+-
+-        space = condition_string + strcspn (condition_string, " ");
+-        len = space - condition_string;
+-        key = space;
+-        while (isspace ((unsigned char)*key)) {
+-                key++;
+-        }
+-
+-        kind = CSM_CONDITION_UNKNOWN;
+-
+-        if (!g_ascii_strncasecmp (condition_string, "if-exists", len) && key) {
+-                kind = CSM_CONDITION_IF_EXISTS;
+-        } else if (!g_ascii_strncasecmp (condition_string, "unless-exists", len) && key) {
+-                kind = CSM_CONDITION_UNLESS_EXISTS;
+-        } else if (!g_ascii_strncasecmp (condition_string, "GSettings", len)) {
+-                kind = CSM_CONDITION_GSETTINGS;
+-        } else if (!g_ascii_strncasecmp (condition_string, "GNOME3", len)) {
+-                condition_string = key;
+-                space = condition_string + strcspn (condition_string, " ");
+-                len = space - condition_string;
+-                key = space;
+-                while (isspace ((unsigned char)*key)) {
+-                        key++;
+-                }
+-                if (!g_ascii_strncasecmp (condition_string, "if-session", len) && key) {
+-                        kind = CSM_CONDITION_IF_SESSION;
+-                } else if (!g_ascii_strncasecmp (condition_string, "unless-session", len) && key) {
+-                        kind = CSM_CONDITION_UNLESS_SESSION;
+-                }
+-        }
+-
+-        if (kind == CSM_CONDITION_UNKNOWN) {
+-                key = NULL;
+-        }
+-
+-        if (keyp != NULL) {
+-                *keyp = g_strdup (key);
+-        }
+-
+-        if (condition_kindp != NULL) {
+-                *condition_kindp = kind;
+-        }
+-
+-        return (kind != CSM_CONDITION_UNKNOWN);
+-}
+-
+ static void
+ if_exists_condition_cb (GFileMonitor     *monitor,
+                         GFile            *file,
+@@ -404,7 +340,7 @@ if_session_condition_cb (GObject    *object,
+ 
+         priv = CSM_AUTOSTART_APP (app)->priv;
+ 
+-        parse_condition_string (priv->condition_string, NULL, &key);
++        csm_autostart_skip_parse_condition (priv->condition_string, NULL, &key);
+ 
+         g_object_get (object, "session-name", &session_name, NULL);
+         condition = strcmp (session_name, key) == 0;
+@@ -440,7 +376,7 @@ unless_session_condition_cb (GObject    *object,
+ 
+         priv = CSM_AUTOSTART_APP (app)->priv;
+ 
+-        parse_condition_string (priv->condition_string, NULL, &key);
++        csm_autostart_skip_parse_condition (priv->condition_string, NULL, &key);
+ 
+         g_object_get (object, "session-name", &session_name, NULL);
+         condition = strcmp (session_name, key) != 0;
+@@ -481,7 +417,7 @@ setup_condition_monitor (CsmAutostartApp *app)
+         }
+ 
+         key = NULL;
+-        res = parse_condition_string (app->priv->condition_string, &kind, &key);
++        res = csm_autostart_skip_parse_condition (app->priv->condition_string, &kind, &key);
+         if (! res) {
+                 g_free (key);
+                 return;
+@@ -839,7 +775,7 @@ is_conditionally_disabled (CsmApp *app)
+         }
+ 
+         key = NULL;
+-        res = parse_condition_string (priv->condition_string, &kind, &key);
++        res = csm_autostart_skip_parse_condition (priv->condition_string, &kind, &key);
+         if (! res) {
+                 g_free (key);
+                 return TRUE;
+diff --git a/cinnamon-session/csm-autostart-generator.c b/cinnamon-session/csm-autostart-generator.c
+new file mode 100644
+index 0000000..4c27e1c
+--- /dev/null
++++ b/cinnamon-session/csm-autostart-generator.c
+@@ -0,0 +1,307 @@
++/* csm-autostart-generator.c: a systemd user generator.
++ *
++ * For each session whose session file sets X-Unity-AutostartBySystemd and
++ * X-Unity-AutostartKeepsGnomeKeys, cinnamon-session keeps the autostart
++ * entries that carry keys systemd's xdg-autostart generator does not carry
++ * over (csm_autostart_skip_kept_for_keys()). For each of those entries this
++ * writes a drop-in for the unit systemd's generator makes of it, so that the
++ * unit is skipped in that session's desktop and runs elsewhere as before.
++ *
++ * The directories are the ones cinnamon-session sees in that session: this
++ * process's XDG dirs plus the ones x11-common's 60x11-common_xdg_path adds
++ * for DESKTOP_SESSION=<session>. Only GKeyFile and GDesktopAppInfo are used,
++ * without GIO modules: a generator runs while the user manager reloads. It
++ * always exits 0.
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License as
++ * published by the Free Software Foundation; either version 2 of the
++ * License, or (at your option) any later version.
++ */
++
++#include <errno.h>
++#include <string.h>
++
++#include <glib.h>
++#include <glib/gstdio.h>
++#include <gio/gdesktopappinfo.h>
++
++#include "csm-autostart-skip.h"
++
++#define CONDITION_HELPER "/usr/lib/systemd/systemd-xdg-autostart-condition"
++#define DROP_IN_NAME "60-cinnamon-session-keeps.conf"
++
++/* the roots of x11-common's per-session directories; the unit test sets its own */
++static const char *etc_xdg = "/etc/xdg";
++static const char *usr_share = "/usr/share";
++
++static void
++add_session_names (GHashTable *names,
++                   const char *dir)
++{
++        char       *path;
++        GDir       *gdir;
++        const char *name;
++
++        path = g_build_filename (dir, "cinnamon-session", "sessions", NULL);
++        gdir = g_dir_open (path, 0, NULL);
++        g_free (path);
++        if (gdir == NULL)
++                return;
++
++        while ((name = g_dir_read_name (gdir)) != NULL)
++                if (g_str_has_suffix (name, ".session"))
++                        g_hash_table_add (names, g_strndup (name, strlen (name) - strlen (".session")));
++
++        g_dir_close (gdir);
++}
++
++/* x11-common's 60x11-common_xdg_path: the session's own directory first. */
++static char **
++dirs_for_session (const char * const *dirs,
++                  const char         *own)
++{
++        GPtrArray *result;
++        guint      i;
++
++        result = g_ptr_array_new ();
++        if (own != NULL && !g_strv_contains (dirs, own))
++                g_ptr_array_add (result, g_strdup (own));
++        for (i = 0; dirs[i]; i++)
++                g_ptr_array_add (result, g_strdup (dirs[i]));
++        g_ptr_array_add (result, NULL);
++
++        return (char **) g_ptr_array_free (result, FALSE);
++}
++
++/* Records, for each autostart file name the session keeps for its keys,
++ * the session's desktop name. */
++static void
++add_kept_entries (GHashTable         *kept,
++                  const char         *desktop,
++                  const char         *user_config_dir,
++                  const char * const *config_dirs,
++                  const char * const *data_dirs)
++{
++        GHashTable  *seen;
++        char       **dirs;
++        guint        i;
++
++        seen = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
++        dirs = csm_autostart_skip_autostart_dirs (user_config_dir, config_dirs, data_dirs);
++
++        for (i = 0; dirs[i]; i++) {
++                GDir       *gdir;
++                const char *name;
++
++                gdir = g_dir_open (dirs[i], 0, NULL);
++                if (gdir == NULL)
++                        continue;
++
++                while ((name = g_dir_read_name (gdir)) != NULL) {
++                        GDesktopAppInfo *info;
++                        char            *path;
++
++                        if (!g_str_has_suffix (name, ".desktop") ||
++                            g_hash_table_contains (seen, name))
++                                continue;
++
++                        /* as cinnamon-session: a file that does not load does
++                         * not take the name, the next directory's may */
++                        path = g_build_filename (dirs[i], name, NULL);
++                        info = g_desktop_app_info_new_from_filename (path);
++                        g_free (path);
++                        if (info == NULL)
++                                continue;
++
++                        g_hash_table_add (seen, g_strdup (name));
++
++                        if (csm_autostart_skip_kept_for_keys (info)) {
++                                GPtrArray *desktops;
++
++                                desktops = g_hash_table_lookup (kept, name);
++                                if (desktops == NULL) {
++                                        desktops = g_ptr_array_new_with_free_func (g_free);
++                                        g_hash_table_insert (kept, g_strdup (name), desktops);
++                                }
++                                if (!g_ptr_array_find_with_equal_func (desktops, desktop, g_str_equal, NULL))
++                                        g_ptr_array_add (desktops, g_strdup (desktop));
++                        }
++
++                        g_object_unref (info);
++                }
++
++                g_dir_close (gdir);
++        }
++
++        g_strfreev (dirs);
++        g_hash_table_unref (seen);
++}
++
++/* goes into ExecCondition unquoted inside quotes: letters, digits, _ . - only */
++static gboolean
++valid_desktop_name (const char *name)
++{
++        const char *p;
++
++        for (p = name; *p; p++)
++                if (!g_ascii_isalnum (*p) && *p != '_' && *p != '.' && *p != '-')
++                        return FALSE;
++        return TRUE;
++}
++
++static void
++collect (GHashTable *kept)
++{
++        const char * const *system_config_dirs;
++        const char * const *system_data_dirs;
++        const char         *user_config_dir;
++        GHashTable         *names;
++        GHashTableIter      iter;
++        gpointer            session;
++        GDir               *gdir;
++        const char         *entry;
++        guint               i;
++
++        user_config_dir = g_get_user_config_dir ();
++        system_config_dirs = g_get_system_config_dirs ();
++        system_data_dirs = g_get_system_data_dirs ();
++
++        names = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
++        add_session_names (names, user_config_dir);
++        for (i = 0; system_config_dirs[i]; i++)
++                add_session_names (names, system_config_dirs[i]);
++        for (i = 0; system_data_dirs[i]; i++)
++                add_session_names (names, system_data_dirs[i]);
++        /* sessions only in the per-session directories x11-common adds */
++        gdir = g_dir_open (etc_xdg, 0, NULL);
++        if (gdir != NULL) {
++                while ((entry = g_dir_read_name (gdir)) != NULL) {
++                        if (g_str_has_prefix (entry, "xdg-")) {
++                                char *dir = g_build_filename (etc_xdg, entry, NULL);
++                                add_session_names (names, dir);
++                                g_free (dir);
++                        }
++                }
++                g_dir_close (gdir);
++        }
++
++        g_hash_table_iter_init (&iter, names);
++        while (g_hash_table_iter_next (&iter, &session, NULL)) {
++                GKeyFile  *keyfile;
++                char      *own_config;
++                char      *own_data;
++                char     **config_dirs;
++                char     **data_dirs;
++                char      *desktop_name;
++                char     **desktops;
++
++                own_config = g_strdup_printf ("%s/xdg-%s", etc_xdg, (char *) session);
++                own_data = g_strcmp0 (session, "gnome") != 0 ? g_strdup_printf ("%s/%s", usr_share, (char *) session) : NULL;
++                config_dirs = dirs_for_session (system_config_dirs, own_config);
++                data_dirs = dirs_for_session (system_data_dirs, own_data);
++
++                csm_autostart_skip_set_session (session);
++                keyfile = csm_autostart_skip_find_session (session, user_config_dir,
++                                                           (const char * const *) config_dirs,
++                                                           (const char * const *) data_dirs);
++                if (keyfile != NULL &&
++                    g_key_file_get_boolean (keyfile, CSM_KEYFILE_SESSION_GROUP, CSM_AUTOSTART_SKIP_SESSION_KEY, NULL) &&
++                    g_key_file_get_boolean (keyfile, CSM_KEYFILE_SESSION_GROUP, CSM_AUTOSTART_SKIP_KEEP_SESSION_KEY, NULL)) {
++                        desktop_name = g_key_file_get_string (keyfile, CSM_KEYFILE_SESSION_GROUP,
++                                                              CSM_KEYFILE_DESKTOP_NAME_KEY, NULL);
++                        desktops = g_strsplit (desktop_name != NULL ? desktop_name : "", ":", -1);
++                        /* the session's own name only: the others may name other desktops too */
++                        if (desktops[0] != NULL && *desktops[0] != '\0') {
++                                if (valid_desktop_name (desktops[0]))
++                                        add_kept_entries (kept, desktops[0], user_config_dir,
++                                                          (const char * const *) config_dirs,
++                                                          (const char * const *) data_dirs);
++                                else
++                                        g_printerr ("cinnamon-session-autostart-generator: %s: unusable DesktopName\n",
++                                                    (char *) session);
++                        }
++                        g_strfreev (desktops);
++                        g_free (desktop_name);
++                }
++
++                if (keyfile != NULL)
++                        g_key_file_free (keyfile);
++                g_strfreev (config_dirs);
++                g_strfreev (data_dirs);
++                g_free (own_config);
++                g_free (own_data);
++        }
++
++        g_hash_table_unref (names);
++}
++
++static void
++write_drop_in (const char *out_dir,
++               const char *name,
++               GPtrArray  *desktops)
++{
++        char   *unit;
++        char   *dir;
++        char   *file;
++        char   *not_show_in;
++        char   *contents;
++        GError *error = NULL;
++
++        g_ptr_array_add (desktops, NULL);
++        not_show_in = g_strjoinv (":", (char **) desktops->pdata);
++        g_ptr_array_remove_index (desktops, desktops->len - 1);
++
++        unit = csm_autostart_skip_unit_name (name);
++        dir = g_strdup_printf ("%s/%s.d", out_dir, unit);
++        file = g_build_filename (dir, DROP_IN_NAME, NULL);
++        contents = g_strdup_printf ("# cinnamon-session-autostart-generator: started by cinnamon-session in %s\n"
++                                    "[Service]\n"
++                                    "ExecCondition=" CONDITION_HELPER " \"\" \"%s\"\n",
++                                    not_show_in, not_show_in);
++
++        if (g_mkdir_with_parents (dir, 0755) != 0)
++                g_printerr ("cinnamon-session-autostart-generator: %s: %s\n", dir, g_strerror (errno));
++        else if (!g_file_set_contents (file, contents, -1, &error)) {
++                g_printerr ("cinnamon-session-autostart-generator: %s\n", error->message);
++                g_error_free (error);
++        }
++
++        g_free (contents);
++        g_free (file);
++        g_free (dir);
++        g_free (unit);
++        g_free (not_show_in);
++}
++
++int
++main (int argc, char **argv)
++{
++        GHashTable     *kept;
++        GHashTableIter  iter;
++        gpointer        name;
++        gpointer        desktops;
++
++        /* systemd passes the normal, early and late output directories */
++        if (argc < 2)
++                return 0;
++
++        /* no GIO modules (gvfs, dconf): this runs while the user manager reloads */
++        g_setenv ("GIO_USE_VFS", "local", TRUE);
++        g_setenv ("GSETTINGS_BACKEND", "memory", TRUE);
++        if (g_getenv ("CSM_AUTOSTART_GENERATOR_ETC_XDG") != NULL)
++                etc_xdg = g_getenv ("CSM_AUTOSTART_GENERATOR_ETC_XDG");
++        if (g_getenv ("CSM_AUTOSTART_GENERATOR_USR_SHARE") != NULL)
++                usr_share = g_getenv ("CSM_AUTOSTART_GENERATOR_USR_SHARE");
++
++        kept = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, (GDestroyNotify) g_ptr_array_unref);
++        collect (kept);
++
++        g_hash_table_iter_init (&iter, kept);
++        while (g_hash_table_iter_next (&iter, &name, &desktops))
++                write_drop_in (argv[1], name, desktops);
++
++        g_hash_table_unref (kept);
++
++        return 0;
++}
+diff --git a/cinnamon-session/csm-autostart-skip.c b/cinnamon-session/csm-autostart-skip.c
+index 937cf7c..e6394b6 100644
+--- a/cinnamon-session/csm-autostart-skip.c
++++ b/cinnamon-session/csm-autostart-skip.c
+@@ -6,9 +6,15 @@
+  * License, or (at your option) any later version.
+  */
+ 
++#include <ctype.h>
++#include <stdlib.h>
++#include <string.h>
++
+ #include "csm-autostart-skip.h"
+ 
+ static gboolean skip_enabled = FALSE;
++static gboolean keep_enabled = FALSE;
++static char    *session_name = NULL;
+ 
+ void
+ csm_autostart_skip_set_enabled (gboolean enabled)
+@@ -22,15 +28,234 @@ csm_autostart_skip_get_enabled (void)
+         return skip_enabled;
+ }
+ 
+-/* The entry is launched by systemd's xdg-autostart generator: it is not
+- * X-systemd-skip, or it is hidden from the session manager under systemd. */
++void
++csm_autostart_skip_set_keep_enabled (gboolean enabled)
++{
++        keep_enabled = enabled;
++}
++
++gboolean
++csm_autostart_skip_get_keep_enabled (void)
++{
++        return keep_enabled;
++}
++
++/* The session the rule is decided for: GNOME3 if-session/unless-session
++ * conditions are decided from its name, as the session manager does. */
++void
++csm_autostart_skip_set_session (const char *session)
++{
++        g_free (session_name);
++        session_name = g_strdup (session);
++}
++
++gboolean
++csm_autostart_skip_parse_condition (const char *condition_string,
++                                    guint      *condition_kindp,
++                                    char      **keyp)
++{
++        const char *space;
++        const char *key;
++        int         len;
++        guint       kind;
++
++        space = condition_string + strcspn (condition_string, " ");
++        len = space - condition_string;
++        key = space;
++        while (isspace ((unsigned char)*key)) {
++                key++;
++        }
++
++        kind = CSM_CONDITION_UNKNOWN;
++
++        if (!g_ascii_strncasecmp (condition_string, "if-exists", len) && key) {
++                kind = CSM_CONDITION_IF_EXISTS;
++        } else if (!g_ascii_strncasecmp (condition_string, "unless-exists", len) && key) {
++                kind = CSM_CONDITION_UNLESS_EXISTS;
++        } else if (!g_ascii_strncasecmp (condition_string, "GSettings", len)) {
++                kind = CSM_CONDITION_GSETTINGS;
++        } else if (!g_ascii_strncasecmp (condition_string, "GNOME3", len)) {
++                condition_string = key;
++                space = condition_string + strcspn (condition_string, " ");
++                len = space - condition_string;
++                key = space;
++                while (isspace ((unsigned char)*key)) {
++                        key++;
++                }
++                if (!g_ascii_strncasecmp (condition_string, "if-session", len) && key) {
++                        kind = CSM_CONDITION_IF_SESSION;
++                } else if (!g_ascii_strncasecmp (condition_string, "unless-session", len) && key) {
++                        kind = CSM_CONDITION_UNLESS_SESSION;
++                }
++        }
++
++        if (kind == CSM_CONDITION_UNKNOWN) {
++                key = NULL;
++        }
++
++        if (keyp != NULL) {
++                *keyp = g_strdup (key);
++        }
++
++        if (condition_kindp != NULL) {
++                *condition_kindp = kind;
++        }
++
++        return (kind != CSM_CONDITION_UNKNOWN);
++}
++
++/* An AutostartCondition systemd can leave as it is: a GNOME3 if-session or
++ * unless-session condition that is true for this session. Such an entry
++ * starts the same with or without the condition. */
++static gboolean
++condition_true_for_session (const char *condition)
++{
++        guint     kind;
++        char     *key;
++        gboolean  result = FALSE;
++
++        if (session_name == NULL ||
++            !csm_autostart_skip_parse_condition (condition, &kind, &key))
++                return FALSE;
++
++        if (kind == CSM_CONDITION_IF_SESSION)
++                result = strcmp (session_name, key) == 0;
++        else if (kind == CSM_CONDITION_UNLESS_SESSION)
++                result = strcmp (session_name, key) != 0;
++        g_free (key);
++
++        return result;
++}
++
++/* X-GNOME-Autostart-Delay as the session manager reads it: only in the
++ * Application phase (any phase name it does not know counts as that). */
++static gboolean
++has_delay (GDesktopAppInfo *info)
++{
++        const char *early[] = { "EarlyInitialization", "PreDisplayServer", "DisplayServer",
++                                "Initialization", "WindowManager", "Panel", "Desktop", NULL };
++        char       *phase;
++        char       *delay;
++        gboolean    application;
++        gboolean    result;
++
++        phase = g_desktop_app_info_get_string (info, "X-GNOME-Autostart-Phase");
++        application = phase == NULL || !g_strv_contains (early, phase);
++        g_free (phase);
++
++        delay = g_desktop_app_info_get_string (info, "X-GNOME-Autostart-Delay");
++        result = application && delay != NULL && strtol (delay, NULL, 10) > 0;
++        g_free (delay);
++
++        return result;
++}
++
++/* The file is in a .../gnome/autostart directory, which systemd does not read. */
++static gboolean
++in_gnome_autostart_dir (GDesktopAppInfo *info)
++{
++        const char *file;
++        char       *dir;
++        char       *parent;
++        char       *base;
++        char       *parent_base;
++        gboolean    result;
++
++        file = g_desktop_app_info_get_filename (info);
++        if (file == NULL)
++                return FALSE;
++
++        dir = g_path_get_dirname (file);
++        parent = g_path_get_dirname (dir);
++        base = g_path_get_basename (dir);
++        parent_base = g_path_get_basename (parent);
++        result = g_strcmp0 (base, "autostart") == 0 && g_strcmp0 (parent_base, "gnome") == 0;
++        g_free (dir);
++        g_free (parent);
++        g_free (base);
++        g_free (parent_base);
++
++        return result;
++}
++
++/* Hidden as systemd's generator reads it, which also takes yes, y, t and on:
++ * such an entry has no unit, and is not ours to start either. */
++static gboolean
++hidden_for_systemd (GDesktopAppInfo *info)
++{
++        const char *values[] = { "1", "yes", "y", "true", "t", "on", NULL };
++        char       *value;
++        gboolean    result = FALSE;
++        guint       i;
++
++        value = g_desktop_app_info_get_string (info, G_KEY_FILE_DESKTOP_KEY_HIDDEN);
++        for (i = 0; value != NULL && values[i] != NULL; i++)
++                if (g_ascii_strcasecmp (value, values[i]) == 0)
++                        result = TRUE;
++        g_free (value);
++
++        return result;
++}
++
++/* The entry has an AutostartCondition, in any form, that systemd cannot
++ * leave as it is. */
++static gboolean
++keeps_condition (GDesktopAppInfo *info)
++{
++        char     *condition;
++        gboolean  result;
++
++        if (!g_desktop_app_info_has_key (info, "AutostartCondition"))
++                return FALSE;
++
++        condition = g_desktop_app_info_get_string (info, "AutostartCondition");
++        result = condition == NULL || !condition_true_for_session (condition);
++        g_free (condition);
++
++        return result;
++}
++
++/* The entry carries a key systemd's xdg-autostart generator does not carry
++ * over (AutostartCondition in any form but a session condition true for this
++ * session, X-GNOME-Autostart-enabled not true, a delay), or systemd does not
++ * read its directory. X-systemd-skip entries
++ * and entries hidden under systemd are decided by their own keys. */
++gboolean
++csm_autostart_skip_kept_for_keys (GDesktopAppInfo *info)
++{
++        if (g_desktop_app_info_get_boolean (info, CSM_AUTOSTART_SKIP_HIDDEN_KEY) ||
++            g_desktop_app_info_get_boolean (info, CSM_AUTOSTART_SKIP_SYSTEMD_KEY) ||
++            hidden_for_systemd (info))
++                return FALSE;
++
++        return keeps_condition (info) ||
++               (g_desktop_app_info_has_key (info, "X-GNOME-Autostart-enabled") &&
++                !g_desktop_app_info_get_boolean (info, "X-GNOME-Autostart-enabled")) ||
++               has_delay (info) ||
++               in_gnome_autostart_dir (info);
++}
++
++/* The entry is launched by systemd's xdg-autostart generator: it is hidden
++ * from the session manager under systemd, or it is not X-systemd-skip and,
++ * when the session keeps them, carries no key systemd loses. */
+ gboolean
+ csm_autostart_skip_left_to_systemd (GDesktopAppInfo *info)
+ {
+-        if (!g_desktop_app_info_get_boolean (info, CSM_AUTOSTART_SKIP_SYSTEMD_KEY))
++        if (g_desktop_app_info_get_boolean (info, CSM_AUTOSTART_SKIP_HIDDEN_KEY))
+                 return TRUE;
+ 
+-        return g_desktop_app_info_get_boolean (info, CSM_AUTOSTART_SKIP_HIDDEN_KEY);
++        if (g_desktop_app_info_get_boolean (info, CSM_AUTOSTART_SKIP_SYSTEMD_KEY))
++                return FALSE;
++
++        return !(keep_enabled && csm_autostart_skip_kept_for_keys (info));
++}
++
++/* The GNOME fallback of OnlyShowIn: not for the entries kept for their keys,
++ * which systemd matched against the session's names only. */
++gboolean
++csm_autostart_skip_gnome_fallback (GDesktopAppInfo *info)
++{
++        return !(skip_enabled && keep_enabled && csm_autostart_skip_kept_for_keys (info));
+ }
+ 
+ /* OnlyShowIn/NotShowIn against a colon-separated desktop list, name by
+@@ -68,3 +293,165 @@ csm_autostart_skip_show_in (GDesktopAppInfo *info,
+ 
+         return result;
+ }
++
++static GKeyFile *
++get_session_keyfile_if_valid (const char *path)
++{
++        GKeyFile  *keyfile;
++        gsize      len;
++        char     **list;
++
++        g_debug ("fill: *** Looking if %s is a valid session file", path);
++
++        keyfile = g_key_file_new ();
++
++        if (!g_key_file_load_from_file (keyfile, path, G_KEY_FILE_NONE, NULL)) {
++                g_debug ("Cannot use session '%s': non-existing or invalid file.", path);
++                goto error;
++        }
++
++        if (!g_key_file_has_group (keyfile, CSM_KEYFILE_SESSION_GROUP)) {
++                g_warning ("Cannot use session '%s': no '%s' group.", path, CSM_KEYFILE_SESSION_GROUP);
++                goto error;
++        }
++
++        /* check that we have default providers defined for required providers */
++        list = g_key_file_get_string_list (keyfile,
++                                           CSM_KEYFILE_SESSION_GROUP,
++                                           CSM_KEYFILE_REQUIRED_PROVIDERS_KEY,
++                                           &len, NULL);
++        if (list != NULL) {
++                int i;
++                char *key;
++                char *value;
++
++                for (i = 0; list[i] != NULL; i++) {
++                        key = g_strdup_printf ("%s-%s", CSM_KEYFILE_DEFAULT_PROVIDER_PREFIX, list[i]);
++                        value = g_key_file_get_string (keyfile,
++                                                       CSM_KEYFILE_SESSION_GROUP, key,
++                                                       NULL);
++                        g_free (key);
++
++                        if (value == NULL || *value == '\0') {
++                                g_free (value);
++                                break;
++                        }
++
++                        g_free (value);
++                }
++
++                if (list[i] != NULL) {
++                        g_warning ("Cannot use session '%s': required provider '%s' is not defined.", path, list[i]);
++                        g_strfreev (list);
++                        goto error;
++                }
++
++                g_strfreev (list);
++        }
++
++        /* we don't want an empty session, so if there's no required provider, check
++         * that we do have some required components */
++        if (len == 0) {
++                list = g_key_file_get_string_list (keyfile,
++                                                   CSM_KEYFILE_SESSION_GROUP,
++                                                   CSM_KEYFILE_REQUIRED_COMPONENTS_KEY,
++                                                   &len, NULL);
++                if (list)
++                        g_strfreev (list);
++                if (len == 0) {
++                        g_warning ("Cannot use session '%s': no component in the session.", path);
++                        goto error;
++                }
++        }
++
++        return keyfile;
++
++error:
++        g_key_file_free (keyfile);
++        return NULL;
++}
++
++/* The session file the session manager uses for @session: the first valid
++ * one in the user's config dir, the config dirs, then the data dirs. */
++GKeyFile *
++csm_autostart_skip_find_session (const char         *session,
++                                 const char         *user_config_dir,
++                                 const char * const *config_dirs,
++                                 const char * const *data_dirs)
++{
++        GPtrArray *dirs;
++        GKeyFile  *keyfile;
++        char      *basename;
++        guint      i;
++
++        dirs = g_ptr_array_new ();
++        g_ptr_array_add (dirs, (gpointer) user_config_dir);
++        for (i = 0; config_dirs[i]; i++)
++                g_ptr_array_add (dirs, (gpointer) config_dirs[i]);
++        for (i = 0; data_dirs[i]; i++)
++                g_ptr_array_add (dirs, (gpointer) data_dirs[i]);
++
++        keyfile = NULL;
++        basename = g_strdup_printf ("%s.session", session);
++
++        for (i = 0; i < dirs->len && keyfile == NULL; i++) {
++                char *path;
++
++                path = g_build_filename (dirs->pdata[i], "cinnamon-session", "sessions", basename, NULL);
++                keyfile = get_session_keyfile_if_valid (path);
++                g_free (path);
++        }
++
++        g_ptr_array_free (dirs, TRUE);
++        g_free (basename);
++
++        return keyfile;
++}
++
++/* The autostart directories in the session manager's order. */
++char **
++csm_autostart_skip_autostart_dirs (const char         *user_config_dir,
++                                   const char * const *config_dirs,
++                                   const char * const *data_dirs)
++{
++        GPtrArray *dirs;
++        guint      i;
++
++        dirs = g_ptr_array_new ();
++        g_ptr_array_add (dirs, g_build_filename (user_config_dir, "autostart", NULL));
++        for (i = 0; data_dirs[i]; i++)
++                g_ptr_array_add (dirs, g_build_filename (data_dirs[i], "gnome", "autostart", NULL));
++        for (i = 0; config_dirs[i]; i++)
++                g_ptr_array_add (dirs, g_build_filename (config_dirs[i], "autostart", NULL));
++        g_ptr_array_add (dirs, NULL);
++
++        return (char **) g_ptr_array_free (dirs, FALSE);
++}
++
++/* The unit systemd's xdg-autostart generator makes of a desktop file name:
++ * app-<name without .desktop, escaped as systemd escapes unit names>@autostart.service. */
++char *
++csm_autostart_skip_unit_name (const char *desktop_file_name)
++{
++        GString    *unit;
++        const char *p;
++        gsize       len;
++
++        len = strlen (desktop_file_name);
++        if (g_str_has_suffix (desktop_file_name, ".desktop"))
++                len -= strlen (".desktop");
++
++        unit = g_string_new ("app-");
++        for (p = desktop_file_name; p < desktop_file_name + len; p++) {
++                if (*p == '/')
++                        g_string_append_c (unit, '-');
++                else if ((p == desktop_file_name && *p == '.') ||
++                         !(g_ascii_isalnum (*p) || *p == ':' || *p == '_' || *p == '.'))
++                        g_string_append_printf (unit, "\\x%02x", (guchar) *p);
++                else
++                        g_string_append_c (unit, *p);
++        }
++        g_string_append (unit, "@autostart.service");
++
++        return g_string_free (unit, FALSE);
++}
+diff --git a/cinnamon-session/csm-autostart-skip.h b/cinnamon-session/csm-autostart-skip.h
+index 5af3d05..15996fc 100644
+--- a/cinnamon-session/csm-autostart-skip.h
++++ b/cinnamon-session/csm-autostart-skip.h
+@@ -16,16 +16,53 @@ G_BEGIN_DECLS
+ /* Session file key: systemd's xdg-autostart generator launches the
+  * autostart entries, cinnamon-session only those systemd skips. */
+ #define CSM_AUTOSTART_SKIP_SESSION_KEY "X-Unity-AutostartBySystemd"
++/* Session file key, with the one above: the session manager also keeps the
++ * entries that carry keys systemd's generator does not carry over. */
++#define CSM_AUTOSTART_SKIP_KEEP_SESSION_KEY "X-Unity-AutostartKeepsGnomeKeys"
+ #define CSM_AUTOSTART_SKIP_SYSTEMD_KEY "X-systemd-skip"
+ #define CSM_AUTOSTART_SKIP_HIDDEN_KEY  "X-GNOME-HiddenUnderSystemd"
+ 
++#define CSM_KEYFILE_SESSION_GROUP "Cinnamon Session"
++#define CSM_KEYFILE_DESKTOP_NAME_KEY "DesktopName"
++#define CSM_KEYFILE_REQUIRED_COMPONENTS_KEY "RequiredComponents"
++#define CSM_KEYFILE_REQUIRED_PROVIDERS_KEY  "RequiredProviders"
++#define CSM_KEYFILE_DEFAULT_PROVIDER_PREFIX "DefaultProvider"
++
++enum {
++        CSM_CONDITION_NONE           = 0,
++        CSM_CONDITION_IF_EXISTS      = 1,
++        CSM_CONDITION_UNLESS_EXISTS  = 2,
++        CSM_CONDITION_GSETTINGS      = 4,
++        CSM_CONDITION_IF_SESSION     = 5,
++        CSM_CONDITION_UNLESS_SESSION = 6,
++        CSM_CONDITION_UNKNOWN        = 7
++};
++
+ void     csm_autostart_skip_set_enabled    (gboolean enabled);
+ gboolean csm_autostart_skip_get_enabled    (void);
++void     csm_autostart_skip_set_keep_enabled (gboolean enabled);
++gboolean csm_autostart_skip_get_keep_enabled (void);
++void     csm_autostart_skip_set_session      (const char *session);
++
++gboolean csm_autostart_skip_parse_condition (const char *condition_string,
++                                             guint      *condition_kindp,
++                                             char      **keyp);
+ 
+ gboolean csm_autostart_skip_left_to_systemd (GDesktopAppInfo *info);
++gboolean csm_autostart_skip_kept_for_keys   (GDesktopAppInfo *info);
++gboolean csm_autostart_skip_gnome_fallback  (GDesktopAppInfo *info);
+ gboolean csm_autostart_skip_show_in         (GDesktopAppInfo *info,
+                                              const char      *desktops);
+ 
++GKeyFile *csm_autostart_skip_find_session   (const char         *session,
++                                             const char         *user_config_dir,
++                                             const char * const *config_dirs,
++                                             const char * const *data_dirs);
++char    **csm_autostart_skip_autostart_dirs (const char         *user_config_dir,
++                                             const char * const *config_dirs,
++                                             const char * const *data_dirs);
++char     *csm_autostart_skip_unit_name      (const char         *desktop_file_name);
++
+ G_END_DECLS
+ 
+ #endif /* __CSM_AUTOSTART_SKIP_H__ */
+diff --git a/cinnamon-session/csm-session-fill.c b/cinnamon-session/csm-session-fill.c
+index 86d20a3..793e450 100644
+--- a/cinnamon-session/csm-session-fill.c
++++ b/cinnamon-session/csm-session-fill.c
+@@ -29,13 +29,8 @@
+ #include "csm-process-helper.h"
+ #include "csm-util.h"
+ 
+-#define CSM_KEYFILE_SESSION_GROUP "Cinnamon Session"
+ #define CSM_KEYFILE_RUNNABLE_KEY "IsRunnableHelper"
+ #define CSM_KEYFILE_FALLBACK_KEY "FallbackSession"
+-#define CSM_KEYFILE_DESKTOP_NAME_KEY "DesktopName"
+-#define CSM_KEYFILE_REQUIRED_COMPONENTS_KEY "RequiredComponents"
+-#define CSM_KEYFILE_REQUIRED_PROVIDERS_KEY  "RequiredProviders"
+-#define CSM_KEYFILE_DEFAULT_PROVIDER_PREFIX "DefaultProvider"
+ 
+ /* See https://bugzilla.gnome.org/show_bug.cgi?id=641992 for discussion */
+ #define CSM_RUNNABLE_HELPER_TIMEOUT 3000 /* ms */
+@@ -268,83 +263,6 @@ load_standard_apps (CsmManager *manager,
+         g_debug ("fill: *** Done adding default providers");
+ }
+ 
+-static GKeyFile *
+-get_session_keyfile_if_valid (const char *path)
+-{
+-        GKeyFile  *keyfile;
+-        gsize      len;
+-        char     **list;
+-
+-        g_debug ("fill: *** Looking if %s is a valid session file", path);
+-
+-        keyfile = g_key_file_new ();
+-
+-        if (!g_key_file_load_from_file (keyfile, path, G_KEY_FILE_NONE, NULL)) {
+-                g_debug ("Cannot use session '%s': non-existing or invalid file.", path);
+-                goto error;
+-        }
+-
+-        if (!g_key_file_has_group (keyfile, CSM_KEYFILE_SESSION_GROUP)) {
+-                g_warning ("Cannot use session '%s': no '%s' group.", path, CSM_KEYFILE_SESSION_GROUP);
+-                goto error;
+-        }
+-
+-        /* check that we have default providers defined for required providers */
+-        list = g_key_file_get_string_list (keyfile,
+-                                           CSM_KEYFILE_SESSION_GROUP,
+-                                           CSM_KEYFILE_REQUIRED_PROVIDERS_KEY,
+-                                           &len, NULL);
+-        if (list != NULL) {
+-                int i;
+-                char *key;
+-                char *value;
+-
+-                for (i = 0; list[i] != NULL; i++) {
+-                        key = g_strdup_printf ("%s-%s", CSM_KEYFILE_DEFAULT_PROVIDER_PREFIX, list[i]);
+-                        value = g_key_file_get_string (keyfile,
+-                                                       CSM_KEYFILE_SESSION_GROUP, key,
+-                                                       NULL);
+-                        g_free (key);
+-
+-                        if (IS_STRING_EMPTY (value)) {
+-                                g_free (value);
+-                                break;
+-                        }
+-
+-                        g_free (value);
+-                }
+-
+-                if (list[i] != NULL) {
+-                        g_warning ("Cannot use session '%s': required provider '%s' is not defined.", path, list[i]);
+-                        g_strfreev (list);
+-                        goto error;
+-                }
+-
+-                g_strfreev (list);
+-        }
+-
+-        /* we don't want an empty session, so if there's no required provider, check
+-         * that we do have some required components */
+-        if (len == 0) {
+-                list = g_key_file_get_string_list (keyfile,
+-                                                   CSM_KEYFILE_SESSION_GROUP,
+-                                                   CSM_KEYFILE_REQUIRED_COMPONENTS_KEY,
+-                                                   &len, NULL);
+-                if (list)
+-                        g_strfreev (list);
+-                if (len == 0) {
+-                        g_warning ("Cannot use session '%s': no component in the session.", path);
+-                        goto error;
+-                }
+-        }
+-
+-        return keyfile;
+-
+-error:
+-        g_key_file_free (keyfile);
+-        return NULL;
+-}
+-
+ /**
+  * find_valid_session_keyfile:
+  * @session: name of session
+@@ -356,45 +274,10 @@ error:
+ static GKeyFile *
+ find_valid_session_keyfile (const char *session)
+ {
+-        GPtrArray          *dirs;
+-        const char * const *system_config_dirs;
+-        const char * const *system_data_dirs;
+-        int                 i;
+-        GKeyFile           *keyfile;
+-        char               *basename;
+-        char               *path;
+-
+-        dirs = g_ptr_array_new ();
+-
+-        g_ptr_array_add (dirs, (gpointer) g_get_user_config_dir ());
+-
+-        system_config_dirs = g_get_system_config_dirs ();
+-        for (i = 0; system_config_dirs[i]; i++)
+-                g_ptr_array_add (dirs, (gpointer) system_config_dirs[i]);
+-
+-        system_data_dirs = g_get_system_data_dirs ();
+-        for (i = 0; system_data_dirs[i]; i++)
+-                g_ptr_array_add (dirs, (gpointer) system_data_dirs[i]);
+-
+-        keyfile = NULL;
+-        basename = g_strdup_printf ("%s.session", session);
+-        path = NULL;
+-
+-        for (i = 0; i < dirs->len; i++) {
+-                path = g_build_filename (dirs->pdata[i], "cinnamon-session", "sessions", basename, NULL);
+-                keyfile = get_session_keyfile_if_valid (path);
+-                if (keyfile != NULL)
+-                        break;
+-        }
+-
+-        if (dirs)
+-                g_ptr_array_free (dirs, TRUE);
+-        if (basename)
+-                g_free (basename);
+-        if (path)
+-                g_free (path);
+-
+-        return keyfile;
++        return csm_autostart_skip_find_session (session,
++                                                g_get_user_config_dir (),
++                                                g_get_system_config_dirs (),
++                                                g_get_system_data_dirs ());
+ }
+ 
+ static GKeyFile *
+@@ -497,6 +380,7 @@ csm_session_fill (CsmManager  *manager,
+         }
+ 
+         _csm_manager_set_active_session (manager, actual_session, is_fallback);
++        csm_autostart_skip_set_session (actual_session);
+ 
+         g_free (actual_session);
+ 
+@@ -506,6 +390,10 @@ csm_session_fill (CsmManager  *manager,
+                                                                 CSM_KEYFILE_SESSION_GROUP,
+                                                                 CSM_AUTOSTART_SKIP_SESSION_KEY,
+                                                                 NULL));
++        csm_autostart_skip_set_keep_enabled (g_key_file_get_boolean (keyfile,
++                                                                     CSM_KEYFILE_SESSION_GROUP,
++                                                                     CSM_AUTOSTART_SKIP_KEEP_SESSION_KEY,
++                                                                     NULL));
+ 
+         load_standard_apps (manager, keyfile);
+ 
+diff --git a/cinnamon-session/meson.build b/cinnamon-session/meson.build
+index 7a4d350..2801a0b 100644
+--- a/cinnamon-session/meson.build
++++ b/cinnamon-session/meson.build
+@@ -79,6 +79,14 @@ executable('cinnamon-session-binary',
+   install_dir: get_option('libexecdir'),
+ )
+ 
++autostart_generator = executable('cinnamon-session-autostart-generator',
++  [ 'csm-autostart-generator.c', 'csm-autostart-skip.c' ],
++  dependencies: [ gio, gio_unix, glib ],
++  include_directories: [ rootInclude ],
++  install: true,
++  install_dir: get_option('prefix') / 'lib' / 'systemd' / 'user-generators',
++)
++
+ script_conf = configuration_data()
+ script_conf.set('libexecdir', get_option('prefix') / get_option('libexecdir'))
+ 
+@@ -112,4 +120,6 @@ test('autostart-skip',
+     dependencies: [ gio, gio_unix, glib ],
+     include_directories: [ rootInclude ],
+   ),
++  env: [ 'CSM_TEST_GENERATOR=' + autostart_generator.full_path() ],
++  depends: autostart_generator,
+ )
+diff --git a/cinnamon-session/test-autostart-skip.c b/cinnamon-session/test-autostart-skip.c
+index 1d32b6e..71e09fc 100644
+--- a/cinnamon-session/test-autostart-skip.c
++++ b/cinnamon-session/test-autostart-skip.c
+@@ -1,10 +1,14 @@
+-/* test-autostart-skip.c: the X-Unity-AutostartBySystemd rules.
++/* test-autostart-skip.c: the X-Unity-AutostartBySystemd and
++ * X-Unity-AutostartKeepsGnomeKeys rules.
+  *
+  * Without an argument: per-name OnlyShowIn/NotShowIn against GLib's own
+- * g_desktop_app_info_get_show_in() for XDG_CURRENT_DESKTOP, and the
+- * X-systemd-skip/X-GNOME-HiddenUnderSystemd rules.
++ * g_desktop_app_info_get_show_in() for XDG_CURRENT_DESKTOP, the
++ * X-systemd-skip/X-GNOME-HiddenUnderSystemd rules, the entries kept for
++ * their keys, unit names, and (with CSM_TEST_GENERATOR set to the
++ * generator) the generator's drop-ins over a set of directories.
+  * With a directory: prints, for each .desktop file in it, the decision of
+- * is_disabled()'s desktop checks without and with the session key.
++ * is_disabled()'s desktop checks without the session keys, with the first,
++ * and with both.
+  *
+  * This program is free software; you can redistribute it and/or
+  * modify it under the terms of the GNU General Public License as
+@@ -12,7 +16,10 @@
+  * License, or (at your option) any later version.
+  */
+ 
++#include <string.h>
++
+ #include <glib.h>
++#include <glib/gstdio.h>
+ #include <gio/gdesktopappinfo.h>
+ 
+ #include "csm-autostart-skip.h"
+@@ -47,15 +54,24 @@ info_from_data (const char *keys)
+ 
+ /* is_disabled()'s desktop checks, as in csm-autostart-app.c */
+ static const char *
+-decision (GDesktopAppInfo *info, gboolean skip)
++decision (GDesktopAppInfo *info, gboolean skip, gboolean keep)
+ {
++        const char *result;
++
++        csm_autostart_skip_set_enabled (skip);
++        csm_autostart_skip_set_keep_enabled (keep);
+         if (skip && csm_autostart_skip_left_to_systemd (info))
+-                return "left-to-systemd";
+-        if (!g_desktop_app_info_get_show_in (info, "GNOME") &&
+-            (skip ? !csm_autostart_skip_show_in (info, DESKTOPS)
+-                  : !g_desktop_app_info_get_show_in (info, DESKTOPS)))
+-                return "not-for";
+-        return "started";
++                result = "left-to-systemd";
++        else if ((!csm_autostart_skip_gnome_fallback (info) ||
++                  !g_desktop_app_info_get_show_in (info, "GNOME")) &&
++                 (skip ? !csm_autostart_skip_show_in (info, DESKTOPS)
++                       : !g_desktop_app_info_get_show_in (info, DESKTOPS)))
++                result = "not-for";
++        else
++                result = "started";
++        csm_autostart_skip_set_enabled (FALSE);
++        csm_autostart_skip_set_keep_enabled (FALSE);
++        return result;
+ }
+ 
+ static void
+@@ -107,6 +123,342 @@ static void
+ test_off_by_default (void)
+ {
+         g_assert_false (csm_autostart_skip_get_enabled ());
++        g_assert_false (csm_autostart_skip_get_keep_enabled ());
++}
++
++static void
++test_kept_for_keys (void)
++{
++        const struct { const char *keys; gboolean kept; } cases[] = {
++                { "", FALSE },
++                { "AutostartCondition=GSettings org.gnome.desktop.a11y.applications screen-keyboard-enabled\n", TRUE },
++                { "AutostartCondition=GNOME3 unless-session gnome\n", TRUE },
++                { "AutostartCondition=unless-exists foo\n", TRUE },
++                { "AutostartCondition=nonsense\n", TRUE },
++                { "AutostartCondition=\n", TRUE },
++                { "X-KDE-autostart-condition=foo:bar:baz:true\n", FALSE },
++                { "X-GNOME-Autostart-enabled=false\n", TRUE },
++                { "X-GNOME-Autostart-enabled=False\n", TRUE },
++                { "X-GNOME-Autostart-enabled=no\n", TRUE },
++                { "X-GNOME-Autostart-enabled=true\n", FALSE },
++                { "X-GNOME-Autostart-Delay=2\n", TRUE },
++                { "X-GNOME-Autostart-Delay=+5\n", TRUE },
++                { "X-GNOME-Autostart-Delay= 5\n", TRUE },
++                { "X-GNOME-Autostart-Delay=0\n", FALSE },
++                { "X-GNOME-Autostart-Delay=-3\n", FALSE },
++                { "X-GNOME-Autostart-Delay=abc\n", FALSE },
++                { "X-GNOME-Autostart-Delay=5\nX-GNOME-Autostart-Phase=Panel\n", FALSE },
++                { "X-GNOME-Autostart-Delay=5\nX-GNOME-Autostart-Phase=Applications\n", TRUE },
++                { "X-GNOME-Autostart-Delay=5\nX-GNOME-Autostart-Phase=Application\n", TRUE },
++                { "X-GNOME-Autostart-Delay=5\nX-systemd-skip=true\n", FALSE },
++                { "X-GNOME-Autostart-Delay=5\nX-GNOME-HiddenUnderSystemd=true\n", FALSE },
++                { "AutostartCondition=GSettings a b\nX-systemd-skip=true\nX-GNOME-HiddenUnderSystemd=true\n", FALSE },
++                /* Hidden as systemd reads it: no unit, and not started here either */
++                { "Hidden=yes\nX-GNOME-Autostart-Delay=5\n", FALSE },
++                { "Hidden=On\nAutostartCondition=GSettings a b\n", FALSE },
++                { "Hidden=t\nX-GNOME-Autostart-enabled=false\n", FALSE },
++                { "Hidden=no\nX-GNOME-Autostart-Delay=5\n", TRUE },
++                /* GLib reads X-systemd-skip=yes as false: systemd skips it, the session keeps it */
++                { "X-systemd-skip=yes\nX-GNOME-Autostart-Delay=5\n", TRUE },
++        };
++        guint i;
++
++        for (i = 0; i < G_N_ELEMENTS (cases); i++) {
++                GDesktopAppInfo *info = info_from_data (cases[i].keys);
++
++                if (csm_autostart_skip_kept_for_keys (info) != cases[i].kept)
++                        g_error ("kept_for_keys should be %d for:\n%s", cases[i].kept, cases[i].keys);
++                g_object_unref (info);
++        }
++}
++
++static void
++test_session_conditions (void)
++{
++        /* decided from the session name with the session manager's own parser */
++        const struct { const char *keys; gboolean kept; } cases[] = {
++                { "AutostartCondition=GNOME3 unless-session gnome\n", FALSE },
++                { "AutostartCondition=GNOME3 if-session unity\n", FALSE },
++                { "AutostartCondition=GNOME3 if-session gnome\n", TRUE },
++                { "AutostartCondition=GNOME3 unless-session unity\n", TRUE },
++                { "AutostartCondition=gnome3 IF-SESSION unity\n", FALSE },
++                { "AutostartCondition=GNOME3 if unity\n", FALSE },
++                { "AutostartCondition=GNOME3 if-session\n", TRUE },
++                { "AutostartCondition=GNOME3 sometimes unity\n", TRUE },
++                { "AutostartCondition=if-exists unity\n", TRUE },
++                { "AutostartCondition=GSettings a b\n", TRUE },
++                { "AutostartCondition=GNOME3 unless-session gnome\nX-GNOME-Autostart-Delay=2\n", TRUE },
++        };
++        guint i;
++
++        csm_autostart_skip_set_session ("unity");
++        for (i = 0; i < G_N_ELEMENTS (cases); i++) {
++                GDesktopAppInfo *info = info_from_data (cases[i].keys);
++
++                if (csm_autostart_skip_kept_for_keys (info) != cases[i].kept)
++                        g_error ("kept_for_keys in session unity should be %d for:\n%s", cases[i].kept, cases[i].keys);
++                g_object_unref (info);
++        }
++        /* without a session name a session condition is kept */
++        csm_autostart_skip_set_session (NULL);
++        {
++                GDesktopAppInfo *info = info_from_data ("AutostartCondition=GNOME3 unless-session gnome\n");
++                g_assert_true (csm_autostart_skip_kept_for_keys (info));
++                g_object_unref (info);
++        }
++}
++
++static void
++test_left_to_systemd_keep (void)
++{
++        const struct { const char *keys; gboolean left_without; gboolean left_with; } cases[] = {
++                { "", TRUE, TRUE },
++                { "X-GNOME-Autostart-Delay=60\n", TRUE, FALSE },
++                { "X-GNOME-Autostart-enabled=false\n", TRUE, FALSE },
++                { "AutostartCondition=GSettings a b\n", TRUE, FALSE },
++                { "X-systemd-skip=true\n", FALSE, FALSE },
++                { "X-GNOME-HiddenUnderSystemd=true\nX-GNOME-Autostart-Delay=60\n", TRUE, TRUE },
++        };
++        guint i;
++
++        for (i = 0; i < G_N_ELEMENTS (cases); i++) {
++                GDesktopAppInfo *info = info_from_data (cases[i].keys);
++
++                g_assert_cmpint (csm_autostart_skip_left_to_systemd (info), ==, cases[i].left_without);
++                csm_autostart_skip_set_keep_enabled (TRUE);
++                g_assert_cmpint (csm_autostart_skip_left_to_systemd (info), ==, cases[i].left_with);
++                csm_autostart_skip_set_keep_enabled (FALSE);
++                g_object_unref (info);
++        }
++}
++
++static void
++test_gnome_fallback (void)
++{
++        GDesktopAppInfo *skip = info_from_data ("X-systemd-skip=true\nOnlyShowIn=GNOME;\n");
++        GDesktopAppInfo *kept = info_from_data ("X-GNOME-Autostart-Delay=2\nOnlyShowIn=GNOME;\n");
++        GDesktopAppInfo *plain = info_from_data ("OnlyShowIn=GNOME;\n");
++
++        /* both keys: an X-systemd-skip entry keeps the fallback, a kept one does not */
++        g_assert_cmpstr (decision (skip, TRUE, TRUE), ==, "started");
++        g_assert_cmpstr (decision (kept, TRUE, TRUE), ==, "not-for");
++        g_assert_cmpstr (decision (plain, TRUE, TRUE), ==, "left-to-systemd");
++        /* the first key only: as before */
++        g_assert_cmpstr (decision (skip, TRUE, FALSE), ==, "started");
++        g_assert_cmpstr (decision (kept, TRUE, FALSE), ==, "left-to-systemd");
++        /* no key: the fallback starts all of them */
++        g_assert_cmpstr (decision (kept, FALSE, FALSE), ==, "started");
++
++        g_object_unref (skip);
++        g_object_unref (kept);
++        g_object_unref (plain);
++}
++
++static void
++test_unit_names (void)
++{
++        /* expected values from systemd-escape */
++        const struct { const char *file; const char *unit; } cases[] = {
++                { "nemo-unity-autostart.desktop", "app-nemo\\x2dunity\\x2dautostart@autostart.service" },
++                { "a@b.desktop", "app-a\\x40b@autostart.service" },
++                { "c+d.desktop", "app-c\\x2bd@autostart.service" },
++                { "e f.desktop", "app-e\\x20f@autostart.service" },
++                { ".hidden.desktop", "app-\\x2ehidden@autostart.service" },
++                { "\xc3\xbc" "ber.desktop", "app-\\xc3\\xbc" "ber@autostart.service" },
++                { "x:y_z.w.desktop", "app-x:y_z.w@autostart.service" },
++                { "back\\slash.desktop", "app-back\\x5cslash@autostart.service" },
++        };
++        guint i;
++
++        for (i = 0; i < G_N_ELEMENTS (cases); i++) {
++                char *unit = csm_autostart_skip_unit_name (cases[i].file);
++                g_assert_cmpstr (unit, ==, cases[i].unit);
++                g_free (unit);
++        }
++}
++
++static void
++write_file (const char *dir, const char *name, const char *contents)
++{
++        char *path = g_build_filename (dir, name, NULL);
++
++        g_assert_cmpint (g_mkdir_with_parents (dir, 0755), ==, 0);
++        g_assert_true (g_file_set_contents (path, contents, -1, NULL));
++        g_free (path);
++}
++
++static void
++remove_tree (const char *path)
++{
++        GDir       *dir;
++        const char *name;
++
++        dir = g_dir_open (path, 0, NULL);
++        if (dir != NULL) {
++                while ((name = g_dir_read_name (dir)) != NULL) {
++                        char *child = g_build_filename (path, name, NULL);
++                        remove_tree (child);
++                        g_free (child);
++                }
++                g_dir_close (dir);
++        }
++        g_remove (path);
++}
++
++static void
++run_generator (const char *generator, const char *root, const char *out)
++{
++        char  *argv[3];
++        char **envp;
++        char  *path;
++        int    status;
++
++        envp = g_get_environ ();
++        path = g_build_filename (root, "user", NULL);
++        envp = g_environ_setenv (envp, "XDG_CONFIG_HOME", path, TRUE);
++        g_free (path);
++        path = g_build_filename (root, "etc", NULL);
++        envp = g_environ_setenv (envp, "XDG_CONFIG_DIRS", path, TRUE);
++        g_free (path);
++        path = g_build_filename (root, "share", NULL);
++        envp = g_environ_setenv (envp, "XDG_DATA_DIRS", path, TRUE);
++        g_free (path);
++        path = g_build_filename (root, "etcroot", NULL);
++        envp = g_environ_setenv (envp, "CSM_AUTOSTART_GENERATOR_ETC_XDG", path, TRUE);
++        g_free (path);
++        path = g_build_filename (root, "usrshare", NULL);
++        envp = g_environ_setenv (envp, "CSM_AUTOSTART_GENERATOR_USR_SHARE", path, TRUE);
++        g_free (path);
++
++        remove_tree (out);
++        g_assert_cmpint (g_mkdir_with_parents (out, 0755), ==, 0);
++        argv[0] = (char *) generator;
++        argv[1] = (char *) out;
++        argv[2] = NULL;
++        g_assert_true (g_spawn_sync (NULL, argv, envp, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL, &status, NULL));
++        g_assert_true (g_spawn_check_wait_status (status, NULL));
++        g_strfreev (envp);
++}
++
++static char *
++drop_in (const char *out, const char *unit)
++{
++        char *path;
++        char *contents = NULL;
++
++        path = g_strdup_printf ("%s/%s.d/60-cinnamon-session-keeps.conf", out, unit);
++        g_file_get_contents (path, &contents, NULL, NULL);
++        g_free (path);
++        return contents;
++}
++
++#define ENTRY "[Desktop Entry]\nType=Application\nName=t\nExec=true\n"
++
++static void
++test_generator (void)
++{
++        const char *generator;
++        char       *root;
++        char       *user;
++        char       *etc;
++        char       *share;
++        char       *out;
++        char       *dir;
++        char       *conf;
++
++        generator = g_getenv ("CSM_TEST_GENERATOR");
++        if (generator == NULL) {
++                g_test_skip ("CSM_TEST_GENERATOR not set");
++                return;
++        }
++
++        root = g_dir_make_tmp ("csm-autostart-XXXXXX", NULL);
++        g_assert_nonnull (root);
++        user = g_build_filename (root, "user", NULL);
++        etc = g_build_filename (root, "etc", NULL);
++        share = g_build_filename (root, "share", NULL);
++        out = g_build_filename (root, "out", NULL);
++
++        dir = g_build_filename (share, "cinnamon-session", "sessions", NULL);
++        write_file (dir, "unity.session", "[Cinnamon Session]\nRequiredComponents=x;\nDesktopName=Unity:Unity7:ubuntu\n"
++                                          "X-Unity-AutostartBySystemd=true\nX-Unity-AutostartKeepsGnomeKeys=true\n");
++        write_file (dir, "other.session", "[Cinnamon Session]\nRequiredComponents=x;\nDesktopName=Other\n"
++                                          "X-Unity-AutostartBySystemd=true\n");
++        g_free (dir);
++
++        dir = g_build_filename (etc, "autostart", NULL);
++        write_file (dir, "plain.desktop", ENTRY);
++        write_file (dir, "delayed.desktop", ENTRY "X-GNOME-Autostart-Delay=60\n");
++        write_file (dir, "cond-x.desktop", ENTRY "AutostartCondition=GSettings a b\n");
++        write_file (dir, "skip.desktop", ENTRY "X-systemd-skip=true\nX-GNOME-Autostart-Delay=5\n");
++        write_file (dir, "overridden.desktop", ENTRY);
++        write_file (dir, "fallthrough.desktop", ENTRY);
++        write_file (dir, "per-session.desktop", ENTRY);
++        write_file (dir, "hidden-yes.desktop", ENTRY "Hidden=yes\nX-GNOME-Autostart-Delay=5\n");
++        write_file (dir, "session-true.desktop", ENTRY "AutostartCondition=GNOME3 unless-session gnome\n");
++        write_file (dir, "session-false.desktop", ENTRY "AutostartCondition=GNOME3 if-session gnome\n");
++        g_free (dir);
++        dir = g_build_filename (user, "autostart", NULL);
++        /* a user's copy turns an entry off; another user's copy does not load (TryExec) */
++        write_file (dir, "overridden.desktop", ENTRY "X-GNOME-Autostart-enabled=false\n");
++        write_file (dir, "fallthrough.desktop", ENTRY "TryExec=/nonexistent/program\nX-GNOME-Autostart-Delay=5\n");
++        write_file (dir, "delayed.desktop", ENTRY "Hidden=true\n");
++        g_free (dir);
++        dir = g_build_filename (share, "gnome", "autostart", NULL);
++        write_file (dir, "gnome-dir.desktop", ENTRY);
++        g_free (dir);
++        /* x11-common's per-session config dir comes before the config dirs */
++        dir = g_build_filename (root, "etcroot", "xdg-unity", "autostart", NULL);
++        write_file (dir, "per-session.desktop", ENTRY "X-GNOME-Autostart-Delay=3\n");
++        g_free (dir);
++
++        run_generator (generator, root, out);
++
++        conf = drop_in (out, "app-cond\\x2dx@autostart.service");
++        g_assert_nonnull (conf);
++        /* the session's first desktop name only; the session without the second key adds nothing */
++        g_assert_nonnull (strstr (conf, "ExecCondition=/usr/lib/systemd/systemd-xdg-autostart-condition \"\" \"Unity\"\n"));
++        g_assert_null (strstr (conf, "Unity7"));
++        g_assert_null (strstr (conf, "Other"));
++        g_free (conf);
++        /* the user's copy wins and turns it off */
++        conf = drop_in (out, "app-overridden@autostart.service");
++        g_assert_nonnull (conf);
++        g_free (conf);
++        /* the user's copy is Hidden: it wins, carries no key (systemd makes no unit for it) */
++        g_assert_null (drop_in (out, "app-delayed@autostart.service"));
++        /* the user's copy does not load: the system file without keys wins */
++        g_assert_null (drop_in (out, "app-fallthrough@autostart.service"));
++        g_assert_null (drop_in (out, "app-plain@autostart.service"));
++        g_assert_null (drop_in (out, "app-skip@autostart.service"));
++        g_assert_null (drop_in (out, "app-hidden\\x2dyes@autostart.service"));
++        /* a session condition true in the session stays with systemd; a false one is kept */
++        g_assert_null (drop_in (out, "app-session\\x2dtrue@autostart.service"));
++        conf = drop_in (out, "app-session\\x2dfalse@autostart.service");
++        g_assert_nonnull (conf);
++        g_free (conf);
++        conf = drop_in (out, "app-gnome\\x2ddir@autostart.service");
++        g_assert_nonnull (conf);
++        g_free (conf);
++        conf = drop_in (out, "app-per\\x2dsession@autostart.service");
++        g_assert_nonnull (conf);
++        g_free (conf);
++
++        /* a user's unity.session without the keys switches the generator off for it */
++        dir = g_build_filename (user, "cinnamon-session", "sessions", NULL);
++        write_file (dir, "unity.session", "[Cinnamon Session]\nRequiredComponents=x;\nDesktopName=Unity:Unity7:ubuntu\n"
++                                          "X-Unity-AutostartBySystemd=true\n");
++        g_free (dir);
++        run_generator (generator, root, out);
++        g_assert_null (drop_in (out, "app-cond\\x2dx@autostart.service"));
++        g_assert_null (drop_in (out, "app-overridden@autostart.service"));
++
++        remove_tree (root);
++        g_free (user);
++        g_free (etc);
++        g_free (share);
++        g_free (out);
++        g_free (root);
+ }
+ 
+ static int
+@@ -138,8 +490,8 @@ print_dir (const char *path)
+                     (info = info_from_keyfile (keyfile)) == NULL) {
+                         g_print ("%s unreadable\n", (char *) g_ptr_array_index (names, i));
+                 } else {
+-                        g_print ("%s without-key=%s with-key=%s\n", (char *) g_ptr_array_index (names, i),
+-                                 decision (info, FALSE), decision (info, TRUE));
++                        g_print ("%s without-key=%s with-key=%s with-both=%s\n", (char *) g_ptr_array_index (names, i),
++                                 decision (info, FALSE, FALSE), decision (info, TRUE, FALSE), decision (info, TRUE, TRUE));
+                         g_object_unref (info);
+                 }
+                 g_key_file_unref (keyfile);
+@@ -154,12 +506,20 @@ main (int argc, char **argv)
+ {
+         g_setenv ("XDG_CURRENT_DESKTOP", DESKTOPS, TRUE);
+ 
+-        if (argc == 2)
++        if (argc == 2) {
++                csm_autostart_skip_set_session ("unity");
+                 return print_dir (argv[1]);
++        }
+ 
+         g_test_init (&argc, &argv, NULL);
+         g_test_add_func ("/autostart-skip/off-by-default", test_off_by_default);
+         g_test_add_func ("/autostart-skip/show-in-matches-glib", test_show_in_matches_glib);
+         g_test_add_func ("/autostart-skip/left-to-systemd", test_left_to_systemd);
++        g_test_add_func ("/autostart-skip/kept-for-keys", test_kept_for_keys);
++        g_test_add_func ("/autostart-skip/session-conditions", test_session_conditions);
++        g_test_add_func ("/autostart-skip/left-to-systemd-keep", test_left_to_systemd_keep);
++        g_test_add_func ("/autostart-skip/gnome-fallback", test_gnome_fallback);
++        g_test_add_func ("/autostart-skip/unit-names", test_unit_names);
++        g_test_add_func ("/autostart-skip/generator", test_generator);
+         return g_test_run ();
+ }
