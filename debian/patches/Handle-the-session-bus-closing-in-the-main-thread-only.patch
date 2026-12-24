@@ -1,0 +1,375 @@
+From: NeiroNext <mihail.rozshko@gmail.com>
+Date: Thu, 24 Dec 2026 09:23:47 +0000
+Subject: Handle the session bus closing in the main thread only
+
+main() created a GSettings object before it first asked for the session
+bus. The dconf backend's worker thread connects to the session bus too, and
+whichever thread comes first creates GDBus's shared connection. That
+connection's "closed" signal is emitted in the creating thread, so in some
+sessions on_bus_connection_closed() ran in dconf's worker thread: it removed
+the D-Bus clients and called end_phase() while the main thread was ending
+the same phases. At a reboot, where the bus and the clients go away
+together, both threads could pass end_phase()'s END_SESSION case at once
+and both incremented the phase, past EXIT:
+
+  csm-manager.c:510:phase_num_to_name: code should not be reached
+
+- main() takes the session bus after require_dbus_session() and before the
+  first GSettings object, and keeps the reference until it returns. Without
+  the reference the worker would create the next shared connection.
+- on_bus_connection_closed() does its work in the main context
+  (csm_main_context_invoke_object()), in case the order in main() is ever
+  lost, and warns then.
+
+The abort was seen in 3 of 139 session ends on two test machines, with no
+usable core; the thread was found by reading and with test programs (the
+handler ran in the worker thread in 20 of 420 runs of a program with
+main()'s order of calls). test-main-context tests the helper: a call from
+another thread runs in the main thread, a call from the main thread at
+once.
+
+Forwarded: no
+Last-Update: 2026-12-24
+---
+ cinnamon-session/csm-main-context.c  |  36 ++++++++++
+ cinnamon-session/csm-main-context.h  |  21 ++++++
+ cinnamon-session/csm-manager.c       |  28 ++++++--
+ cinnamon-session/main.c              |  20 ++++--
+ cinnamon-session/meson.build         |   9 +++
+ cinnamon-session/test-main-context.c | 131 +++++++++++++++++++++++++++++++++++
+ 6 files changed, 235 insertions(+), 10 deletions(-)
+ create mode 100644 cinnamon-session/csm-main-context.c
+ create mode 100644 cinnamon-session/csm-main-context.h
+ create mode 100644 cinnamon-session/test-main-context.c
+
+diff --git a/cinnamon-session/csm-main-context.c b/cinnamon-session/csm-main-context.c
+new file mode 100644
+index 0000000..5ae07e3
+--- /dev/null
++++ b/cinnamon-session/csm-main-context.c
+@@ -0,0 +1,36 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include "csm-main-context.h"
++
++/* Runs func (object) in the default main context: at once when the caller
++ * owns that context, otherwise from its main loop. object is a GObject and
++ * is kept alive until func has run. Returns whether the caller was outside
++ * the default main context.
++ *
++ * The manager's state belongs to the main thread, but a signal of a shared
++ * GDBusConnection is emitted in the thread that happened to create the
++ * connection. */
++gboolean
++csm_main_context_invoke_object (GSourceFunc func,
++                                gpointer    object)
++{
++        gboolean outside;
++
++        outside = ! g_main_context_is_owner (g_main_context_default ());
++
++        g_main_context_invoke_full (NULL,
++                                    G_PRIORITY_DEFAULT,
++                                    func,
++                                    g_object_ref (object),
++                                    g_object_unref);
++
++        return outside;
++}
+diff --git a/cinnamon-session/csm-main-context.h b/cinnamon-session/csm-main-context.h
+new file mode 100644
+index 0000000..c99accf
+--- /dev/null
++++ b/cinnamon-session/csm-main-context.h
+@@ -0,0 +1,21 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#ifndef __CSM_MAIN_CONTEXT_H
++#define __CSM_MAIN_CONTEXT_H
++
++#include <glib-object.h>
++
++G_BEGIN_DECLS
++
++gboolean csm_main_context_invoke_object (GSourceFunc func,
++                                         gpointer    object);
++
++G_END_DECLS
++
++#endif /* __CSM_MAIN_CONTEXT_H */
+diff --git a/cinnamon-session/csm-manager.c b/cinnamon-session/csm-manager.c
+index ce24015..9dc67e2 100644
+--- a/cinnamon-session/csm-manager.c
++++ b/cinnamon-session/csm-manager.c
+@@ -39,6 +39,7 @@
+ #include <canberra.h>
+ 
+ #include "csm-manager.h"
++#include "csm-main-context.h"
+ #include "csm-exported-manager.h"
+ #include "csm-exported-dialog.h"
+ 
+@@ -3213,20 +3214,37 @@ on_dbus_proxy_signal (GDBusProxy *proxy,
+     g_free (new_owner);
+ }
+ 
+-static void
+-on_bus_connection_closed (GDBusConnection *connection,
+-                          gboolean         remote_peer_vanished,
+-                          GError          *error,
+-                          gpointer         user_data)
++static gboolean
++bus_connection_closed_in_main (gpointer user_data)
+ {
+         CsmManager *manager;
+ 
+         manager = CSM_MANAGER (user_data);
+ 
++        /* disposed meanwhile */
++        if (manager->priv->connection == NULL)
++                return G_SOURCE_REMOVE;
++
+         g_debug ("CsmManager: dbus disconnected; disconnecting dbus clients...");
+ 
+         manager->priv->dbus_disconnected = TRUE;
+         remove_clients_for_connection (manager, NULL);
++
++        return G_SOURCE_REMOVE;
++}
++
++/* "closed" is emitted in the thread that created the shared connection.
++ * main() takes care that this is the main thread; when it is not, two
++ * threads would end the session's phases at once. */
++static void
++on_bus_connection_closed (GDBusConnection *connection,
++                          gboolean         remote_peer_vanished,
++                          GError          *error,
++                          gpointer         user_data)
++{
++        if (csm_main_context_invoke_object (bus_connection_closed_in_main, user_data))
++                g_warning ("The session bus was closed in another thread than the main one; "
++                           "handling it in the main thread");
+ }
+ 
+ static gboolean csm_manager_is_switch_user_inhibited (CsmManager *manager);
+diff --git a/cinnamon-session/main.c b/cinnamon-session/main.c
+index 233613b..d790d0f 100644
+--- a/cinnamon-session/main.c
++++ b/cinnamon-session/main.c
+@@ -218,17 +218,25 @@ main (int argc, char **argv)
+         };
+ 
+         GSettings *settings;
+-        settings = g_settings_new ("org.cinnamon.SessionManager");
+-
+-        if (g_settings_get_boolean (settings, "x-sync")) {
+-            csm_util_setenv ("GDK_SYNCHRONIZE", "1");
+-        }
++        GDBusConnection *session_bus;
+ 
+         /* Make sure that we have a session bus */
+         if (!require_dbus_session (argc, argv, &error)) {
+                 csm_util_init_error (TRUE, "%s", error->message);
+         }
+ 
++        /* The shared connection to the session bus has to be created by
++         * this thread, and kept: a GSettings backend's worker thread
++         * connects to the bus too, and the connection's "closed" signal is
++         * emitted in the thread that created it. */
++        session_bus = g_bus_get_sync (G_BUS_TYPE_SESSION, NULL, NULL);
++
++        settings = g_settings_new ("org.cinnamon.SessionManager");
++
++        if (g_settings_get_boolean (settings, "x-sync")) {
++            csm_util_setenv ("GDK_SYNCHRONIZE", "1");
++        }
++
+         bindtextdomain (GETTEXT_PACKAGE, LOCALE_DIR);
+         bind_textdomain_codeset (GETTEXT_PACKAGE, "UTF-8");
+         textdomain (GETTEXT_PACKAGE);
+@@ -299,5 +307,7 @@ main (int argc, char **argv)
+ 
+         mdm_log_shutdown ();
+ 
++        g_clear_object (&session_bus);
++
+         return 0;
+ }
+diff --git a/cinnamon-session/meson.build b/cinnamon-session/meson.build
+index 2801a0b..8f55c87 100644
+--- a/cinnamon-session/meson.build
++++ b/cinnamon-session/meson.build
+@@ -35,6 +35,7 @@ cinnamon_session_sources = [
+   'csm-consolekit.c',
+   'csm-dbus-client.c',
+   'csm-inhibitor.c',
++  'csm-main-context.c',
+   'csm-manager.c',
+   'csm-presence.c',
+   'csm-process-helper.c',
+@@ -114,6 +115,14 @@ foreach unit: units
+   )
+ endforeach
+ 
++test('main-context',
++  executable('test-main-context',
++    [ 'test-main-context.c', 'csm-main-context.c' ],
++    dependencies: [ gio, glib ],
++    include_directories: [ rootInclude ],
++  ),
++)
++
+ test('autostart-skip',
+   executable('test-autostart-skip',
+     [ 'test-autostart-skip.c', 'csm-autostart-skip.c' ],
+diff --git a/cinnamon-session/test-main-context.c b/cinnamon-session/test-main-context.c
+new file mode 100644
+index 0000000..753bc2e
+--- /dev/null
++++ b/cinnamon-session/test-main-context.c
+@@ -0,0 +1,131 @@
++/* -*- Mode: C; tab-width: 8; indent-tabs-mode: nil; c-basic-offset: 8 -*-
++ *
++ * Tests of csm_main_context_invoke_object(): a call from another thread is
++ * run by the main thread, a call from the main thread at once.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ */
++
++#include "config.h"
++
++#include <gio/gio.h>
++
++#include "csm-main-context.h"
++
++static GMainLoop *loop;
++static GThread   *main_thread;
++static GThread   *body_thread;
++static int        body_runs;
++static gboolean   outside;
++
++static gboolean
++body (gpointer object)
++{
++        g_assert_true (G_IS_OBJECT (object));
++        body_thread = g_thread_self ();
++        body_runs++;
++        return G_SOURCE_REMOVE;
++}
++
++static gboolean
++quit_cb (gpointer data)
++{
++        g_main_loop_quit (loop);
++        return G_SOURCE_REMOVE;
++}
++
++/* as the worker thread of a GSettings backend: a context of its own */
++static gpointer
++other_thread (gpointer object)
++{
++        GMainContext *context = g_main_context_new ();
++
++        g_main_context_push_thread_default (context);
++        outside = csm_main_context_invoke_object (body, object);
++        g_main_context_pop_thread_default (context);
++        g_main_context_unref (context);
++
++        g_idle_add (quit_cb, NULL);
++        return NULL;
++}
++
++static gboolean
++start_thread_cb (gpointer object)
++{
++        g_thread_unref (g_thread_new ("other", other_thread, object));
++        return G_SOURCE_REMOVE;
++}
++
++static void
++test_from_other_thread (void)
++{
++        GObject *object = g_object_new (G_TYPE_OBJECT, NULL);
++        guint    timeout;
++
++        body_thread = NULL;
++        body_runs = 0;
++        outside = FALSE;
++
++        /* the thread starts once the main thread runs its loop */
++        g_idle_add (start_thread_cb, object);
++        timeout = g_timeout_add_seconds (20, quit_cb, NULL);
++        g_main_loop_run (loop);
++        g_source_remove (timeout);
++        /* the queued call may come after the thread's quit request */
++        while (g_main_context_iteration (NULL, FALSE))
++                ;
++
++        g_assert_true (outside);
++        g_assert_cmpint (body_runs, ==, 1);
++        g_assert_true (body_thread == main_thread);
++
++        g_assert_cmpint (object->ref_count, ==, 1);
++        g_object_unref (object);
++}
++
++static gboolean
++call_on_main_cb (gpointer object)
++{
++        outside = csm_main_context_invoke_object (body, object);
++        /* it has run already */
++        g_assert_cmpint (body_runs, ==, 1);
++        g_main_loop_quit (loop);
++        return G_SOURCE_REMOVE;
++}
++
++static void
++test_from_main_thread (void)
++{
++        GObject *object = g_object_new (G_TYPE_OBJECT, NULL);
++
++        body_thread = NULL;
++        body_runs = 0;
++        outside = TRUE;
++
++        g_idle_add (call_on_main_cb, object);
++        g_main_loop_run (loop);
++
++        g_assert_false (outside);
++        g_assert_cmpint (body_runs, ==, 1);
++        g_assert_true (body_thread == main_thread);
++
++        g_assert_cmpint (object->ref_count, ==, 1);
++        g_object_unref (object);
++}
++
++int
++main (int argc, char **argv)
++{
++        g_test_init (&argc, &argv, NULL);
++
++        main_thread = g_thread_self ();
++        loop = g_main_loop_new (NULL, FALSE);
++
++        g_test_add_func ("/main-context/from-other-thread", test_from_other_thread);
++        g_test_add_func ("/main-context/from-main-thread", test_from_main_thread);
++
++        return g_test_run ();
++}
