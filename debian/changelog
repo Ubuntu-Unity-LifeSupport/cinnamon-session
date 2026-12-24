@@ -1,3 +1,16 @@
+cinnamon-session (6.4.2-1+unity14) resolute; urgency=medium
+
+  * The session manager no longer aborts now and then while the session is
+    ended at a reboot or shutdown ("phase_num_to_name: code should not be
+    reached"), leaving a crash report. In some sessions the closing of the
+    session bus was handled in a worker thread of the settings backend at
+    the same time as the main thread ended the session. The session bus is
+    now set up by the main thread before the first settings object, and its
+    closing is handled in the main thread only (UNITY-20261222-014).
+  * New test in the package build: test-main-context.
+
+ -- Ubuntu Unity Life Support <mihail.rozshko@gmail.com>  Thu, 24 Dec 2026 09:24:07 +0000
+
 cinnamon-session (6.4.2-1+unity13) resolute; urgency=medium
 
   * Autostart entries whose keys systemd's generator does not carry over
