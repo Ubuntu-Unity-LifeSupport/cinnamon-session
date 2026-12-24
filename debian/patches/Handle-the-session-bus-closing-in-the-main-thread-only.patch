@@ -30,6 +30,8 @@ once.
 
 Forwarded: no
 Last-Update: 2026-12-24
+
+Assisted-by: Claude Code:claude-fable-5-2
 ---
  cinnamon-session/csm-main-context.c  |  36 ++++++++++
  cinnamon-session/csm-main-context.h  |  21 ++++++
